@@ -1,12 +1,12 @@
 // @ts-nocheck
-import { LovenseClient } from './lovense-client.js?v=20';
+import { LovenseClient } from './lovense-client.js?v=21';
 import {
     clampStrength, clampDuration, clampDelay,
     convertRedactedTags, DelayedCommandQueue, createUnlockSession,
-} from './haptic-utils.js?v=20';
+} from './haptic-utils.js?v=21';
 import {
     clampToastSeconds, toastOptions, toastrMethod, formatLogLine, toBase64Utf8, LogFileWriter, DEFAULT_TOAST_SECONDS,
-} from './log-utils.js?v=20';
+} from './log-utils.js?v=21';
 import { SlashCommandParser } from '/scripts/slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '/scripts/slash-commands/SlashCommand.js';
 import { SlashCommandArgument, ARGUMENT_TYPE } from '/scripts/slash-commands/SlashCommandArgument.js';
@@ -14,6 +14,8 @@ import { setExtensionPrompt, extension_prompt_types, extension_prompt_roles, get
 
 const MODULE_NAME = 'lovense_integration';
 const EXTENSION_PROMPT_TAG = 'lovense_control';
+const EXTENSION_VERSION = '1.1.4';
+const CACHE_BUSTER = 'v=21';
 
 // Toy capability mappings
 const TOY_CAPABILITIES = {
@@ -70,6 +72,18 @@ let isNativeSupported = false;
 let isShutDown = false; // set by the disable/delete hooks so late async work can't re-arm anything
 let isDeviceOnline = null;
 let toyCacheInterval = null;
+let generationSeq = 0;
+let activeGenId = null;
+let commandSeq = 0;
+let loopIterationSeq = 0;
+let migratedLegacyGuidelines = false;
+let lastPromptLogKey = '';
+let lastToySnapshot = null;
+let pageHideHandler = null;
+let visibilityChangeHandler = null;
+
+const genTag = () => activeGenId || 'none';
+const nextCmdId = () => `c${++commandSeq}`;
 
 // Command playback state.
 // B+C behavior: every command fires ONCE by default. Only commands with
@@ -109,21 +123,25 @@ function notify(level, message, title = 'Lovense', { log = true } = {}) {
 }
 
 /** Write the whole log through SillyTavern's user-files API (overwrites; lands in <user>/user/files/). */
-async function uploadLog(text) {
+async function uploadLog(text, { keepalive = false } = {}) {
     // SillyTavern's /api/files/upload returns HTTP 400 if `data` is empty (e.g. after Clear log),
     // which would falsely trip the .txt fallback and leave the old log intact.
     const safeText = text === '' ? '\n' : text;
-    const res = await fetch('/api/files/upload', {
+    const init = {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify({ name: logFileName, data: toBase64Utf8(safeText) }),
-    });
+    };
+    if (keepalive) init.keepalive = true;
+    const res = await fetch('/api/files/upload', init);
     if (!res.ok) {
         // Some SillyTavern builds forbid certain extensions; fall back to .txt once.
         if (res.status === 400 && logFileName.endsWith('.log')) {
+            const prevName = logFileName;
             logFileName = `${LOG_FILE_BASE}.txt`;
             console.warn('[Lovense] Server refused the .log name; falling back to', logFileName);
-            return uploadLog(text);
+            logEvent('warn', `Server refused ${prevName} (HTTP 400); falling back to ${logFileName}`, 'Log');
+            return uploadLog(logWriter?.text ?? text, { keepalive });
         }
         throw new Error(`log upload failed: HTTP ${res.status}`);
     }
@@ -141,6 +159,8 @@ function loadExistingLog() {
     existingLogPromise ??= (async () => {
         let state = 'ready';
         let found = false;
+        let loadedName = null;
+        let loadedChars = 0;
         for (const name of [`${LOG_FILE_BASE}.log`, `${LOG_FILE_BASE}.txt`]) {
             try {
                 const res = await fetch(`/user/files/${name}`, { cache: 'no-store' });
@@ -149,6 +169,8 @@ function loadExistingLog() {
                     if (/^\s*<(!doctype|html)/i.test(text)) continue; // an HTML fallback page, not our log
                     if (text.trim()) logWriter?.prepend(text);
                     logFileName = name;
+                    loadedName = name;
+                    loadedChars = text.length;
                     found = true;
                     break;
                 }
@@ -159,9 +181,15 @@ function loadExistingLog() {
         }
         if (found) state = 'ready';
         existingLogState = state;
+        if (found) {
+            logEvent('info', `Loaded existing log ${loadedName} (${loadedChars} chars)`, 'Log');
+        } else if (state === 'ready') {
+            logEvent('info', `No existing log file found (404); starting fresh (${logFileName})`, 'Log');
+        }
         if (state === 'unreadable') {
             console.warn('[Lovense] Could not read the existing log file; not saving this session so it is not overwritten.');
-            notify('error', 'Could not read the existing log file, so the log will not be saved this session (to avoid overwriting it). Reload to retry.', 'Lovense');
+            logEvent('error', 'Could not read existing log file; file saving disabled for this session', 'Log');
+            notify('error', 'Could not read the existing log file, so the log will not be saved this session (to avoid overwriting it). Reload to retry.', 'Lovense', { log: false });
         }
         logWriter?.schedule();
     })();
@@ -170,6 +198,7 @@ function loadExistingLog() {
 
 function downloadLog() {
     const text = logWriter?.text || '';
+    logEvent('info', `Download log requested (${text.length} chars, file=${logFileName})`, 'Log');
     const blob = new Blob([text || '(log is empty)\n'], { type: 'text/plain' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -195,6 +224,7 @@ function getSettings() {
         && extensionSettings[MODULE_NAME].customGuidelines.includes(LEGACY_NARRATION_RULE)) {
         extensionSettings[MODULE_NAME].customGuidelines = extensionSettings[MODULE_NAME].customGuidelines
             .replace(LEGACY_NARRATION_RULE, CURRENT_NARRATION_RULE);
+        migratedLegacyGuidelines = true;
         saveSettingsDebounced?.();
     }
     return extensionSettings[MODULE_NAME];
@@ -231,17 +261,21 @@ function startLoopingCommands() {
     }
 
     console.log('[Lovense] Starting command loop with', loopable.length, 'commands');
+    const summary = loopable.map(c => `${c.action}@${c.strength}/${c.duration}s`).join(', ');
+    logEvent('info', `[gen=${genTag()}] Starting command loop (${loopable.length} cmd(s): ${summary})`, 'Loop');
     currentLoopIndex = 0;
+    loopIterationSeq = 0;
     isLooping = true;
 
     const playNext = async () => {
         if (!isLooping || loopable.length === 0) return;
 
         const cmd = loopable[currentLoopIndex];
+        const iter = ++loopIterationSeq;
         console.log('[Lovense] Looping command', currentLoopIndex + 1, 'of', loopable.length, ':', cmd);
 
         try {
-            await client.sendCommand(cmd);
+            await sendLogged(cmd, `Loop #${iter} (${currentLoopIndex + 1}/${loopable.length})`);
         } catch (e) {
             console.warn('[Lovense] Loop command failed:', e);
         }
@@ -273,28 +307,36 @@ function clearLoopState() {
 /** Cancel delayed commands and abort running haptic unlocks. Does not touch the device. */
 function cancelPendingActivity() {
     const cancelled = delayedQueue ? delayedQueue.cancelAll() : 0;
+    const unlockCount = activeUnlocks.size;
     for (const abort of [...activeUnlocks]) {
-        try { abort(); } catch (e) { console.warn('[Lovense] Unlock abort failed:', e); }
+        try { abort(); } catch (e) {
+            console.warn('[Lovense] Unlock abort failed:', e);
+            logEvent('warn', `Unlock abort failed: ${e?.message || e}`, 'Cancel');
+        }
     }
     activeUnlocks.clear();
-    if (cancelled > 0) {
-        console.log(`[Lovense] Cancelled ${cancelled} pending delayed command(s)`);
-        logEvent('info', `Cancelled ${cancelled} pending delayed command(s)`, 'Cancel');
+    if (cancelled > 0 || unlockCount > 0) {
+        console.log(`[Lovense] Cancelled ${cancelled} pending delayed command(s), ${unlockCount} unlock(s)`);
+        logEvent('info', `Cancelled delayed=${cancelled} unlocks=${unlockCount}`, 'Cancel');
     }
 }
 
 /** Full stop: pending delays, running unlocks, loops, and the device itself. */
-function stopEverything() {
+function stopEverything(reason = 'manual') {
+    const queuedCount = messageCommands.length;
+    const wasLooping = isLooping;
+    logEvent('info', `stopEverything reason=${reason} queuedCommands=${queuedCount} wasLooping=${wasLooping}`, 'Stop');
     cancelPendingActivity();
     messageCommands = [];
     stopLoopingCommands();
 }
 
 function stopLoopingCommands() {
+    const wasLooping = isLooping;
     clearLoopState();
 
     if (client) {
-        client.sendCommand({ action: 'Stop', strength: 0, duration: 0 })
+        sendLogged({ action: 'Stop', strength: 0, duration: 0 }, wasLooping ? 'Loop Stop' : 'Stop')
             .catch(e => console.warn('[Lovense] Stop on loop-clear failed:', e));
     }
     console.log('[Lovense] Stopped command loop');
@@ -304,7 +346,8 @@ function startToyCachePolling() {
     stopToyCachePolling();
     // Only poll in local mode where GetToys LAN API is supported
     if (settings?.connectionMode === 'local') {
-        toyCacheInterval = setInterval(updateToyCache, 30000);
+        toyCacheInterval = setInterval(() => updateToyCache(), 30000);
+        logEvent('info', 'Started 30s local toy cache polling', 'ToyCache');
     }
 }
 
@@ -315,31 +358,48 @@ function stopToyCachePolling() {
     }
 }
 
-async function updateToyCache() {
+function summarizeToys(toys) {
+    return Object.entries(toys).map(([id, toy]) => {
+        const name = toy?.name || id;
+        const status = toy?.status ?? '?';
+        const battery = toy?.battery ?? '?';
+        return `${id}:${name}(status=${status},bat=${battery})`;
+    }).join(', ');
+}
+
+async function updateToyCache({ forceLog = false } = {}) {
     if (!client || isShutDown) return;
     try {
         const toys = await client.getToys();
         if (toys && !toys.error) {
             const toyCount = Object.keys(toys).length;
-            if (isDeviceOnline !== true) {
+            const snapshot = summarizeToys(toys);
+            if (isDeviceOnline !== true || snapshot !== lastToySnapshot || forceLog) {
                 console.log(`[Lovense] Connected to toy service (${toyCount} toy${toyCount === 1 ? '' : 's'} cached).`);
+                logEvent('info', `mode=${settings.connectionMode} toys=${toyCount}${snapshot ? ` [${snapshot}]` : ''}`, 'ToyCache');
                 isDeviceOnline = true;
+                lastToySnapshot = snapshot;
             }
             cachedToys = toys;
             updateLovensePrompt();
         } else {
             const errorMsg = toys?.error || 'Unknown error';
-            if (isDeviceOnline !== false) {
+            if (isDeviceOnline !== false || lastToySnapshot !== `err:${errorMsg}` || forceLog) {
                 console.warn(`[Lovense] Unable to reach Lovense device daemon: ${errorMsg}. Using fallback guidelines.`);
+                logEvent('warn', `mode=${settings.connectionMode} unreachable (${errorMsg}); using fallback device profile`, 'ToyCache');
                 isDeviceOnline = false;
+                lastToySnapshot = `err:${errorMsg}`;
             }
             cachedToys = {};
             updateLovensePrompt();
         }
     } catch (e) {
-        if (isDeviceOnline !== false) {
-            console.warn('[Lovense] Could not update toy cache:', e.message || e);
+        const msg = e.message || String(e);
+        if (isDeviceOnline !== false || lastToySnapshot !== `ex:${msg}` || forceLog) {
+            console.warn('[Lovense] Could not update toy cache:', msg);
+            logEvent('error', `mode=${settings.connectionMode} exception: ${msg}`, 'ToyCache');
             isDeviceOnline = false;
+            lastToySnapshot = `ex:${msg}`;
         }
         cachedToys = {};
         updateLovensePrompt();
@@ -442,6 +502,13 @@ function updateLovensePrompt() {
         false,
         extension_prompt_roles.SYSTEM
     );
+    const toyCount = Object.keys(cachedToys).length;
+    const posLabel = promptPosition === extension_prompt_types.IN_PROMPT ? 'IN_PROMPT' : 'IN_CHAT';
+    const key = `${posLabel}|${toyCount}|${prompt.length}|${Boolean(settings.allowDelayedCommands)}|${Boolean(settings.enableHapticUnlock)}`;
+    if (key !== lastPromptLogKey) {
+        lastPromptLogKey = key;
+        logEvent('info', `position=${posLabel} toys=${toyCount} chars=${prompt.length} delayed=${Boolean(settings.allowDelayedCommands)} unlock=${Boolean(settings.enableHapticUnlock)}`, 'Prompt');
+    }
 }
 
 
@@ -477,7 +544,10 @@ function getDelayedQueue() {
     if (!delayedQueue) {
         delayedQueue = new DelayedCommandQueue({
             send: cmd => sendLogged(cmd, 'Delayed fire'),
-            onError: e => console.error('[Lovense] Delayed command failed:', e),
+            onError: e => {
+                console.error('[Lovense] Delayed command failed:', e);
+                logEvent('error', `Delayed command failed: ${e?.message || e}`, 'Delayed');
+            },
             onChange: n => window.$('#lovense_pending_count').text(String(n)),
         });
     }
@@ -490,48 +560,62 @@ function getDelayedQueue() {
  * - delay is honoured only when the user enabled "Allow delayed commands".
  * Callers must pass already-clamped strength/duration.
  */
-async function sendLogged(cmd, label = 'Command') {
+async function sendLogged(cmd, label = 'Command', cmdId = null) {
+    const idPart = cmdId ? ` cmd=${cmdId}` : '';
+    const genPart = `gen=${genTag()}`;
     const target = cmd.toyId ? ` toy=${cmd.toyId}` : '';
+    const startedAt = Date.now();
     try {
         const res = await client.sendCommand(cmd);
+        const elapsedMs = Date.now() - startedAt;
         const ok = res?.code === 200 || res?.result === true;
-        logEvent(ok ? 'info' : 'warn', `${cmd.action} @ ${cmd.strength} for ${cmd.duration}s${target} -> ${ok ? 'ok' : `code ${res?.code}`}`, label);
+        logEvent(
+            ok ? 'info' : 'warn',
+            `[${genPart}${idPart}] mode=${settings.connectionMode} ${cmd.action} @ ${cmd.strength} for ${cmd.duration}s${target} -> ${ok ? 'ok' : `code ${res?.code}`} (${elapsedMs}ms, type=${res?.type || 'http'})`,
+            label,
+        );
         return res;
     } catch (e) {
-        logEvent('error', `${cmd.action} @ ${cmd.strength} for ${cmd.duration}s${target} failed: ${e.message || e}`, label);
+        const elapsedMs = Date.now() - startedAt;
+        logEvent(
+            'error',
+            `[${genPart}${idPart}] mode=${settings.connectionMode} ${cmd.action} @ ${cmd.strength} for ${cmd.duration}s${target} failed (${elapsedMs}ms): ${e.message || e}`,
+            label,
+        );
         throw e;
     }
 }
 
-async function dispatchCommand({ action, strength, duration, toyId = null, delay = 0 }) {
+async function dispatchCommand({ action, strength, duration, toyId = null, delay = 0, cmdId = nextCmdId(), label = 'Command' }) {
     if (String(action).toLowerCase() === 'stop') {
         cancelPendingActivity();
         clearLoopState();
         messageCommands = []; // a Stop mid-message must not be undone by a loop replay at generation end
-        return sendLogged({ action: 'Stop', strength: 0, duration: 0, toyId }, 'Stop');
+        return sendLogged({ action: 'Stop', strength: 0, duration: 0, toyId }, 'Stop', cmdId);
     }
 
     let wait = clampDelay(delay);
     if (wait > 0 && !settings.allowDelayedCommands) {
         console.warn('[Lovense] delay requested but delayed commands are disabled — firing immediately.');
+        logEvent('warn', `[gen=${genTag()} cmd=${cmdId}] delay=${wait}s ignored (allowDelayedCommands=false); firing immediately`, 'Dispatch');
         wait = 0;
     }
 
     if (wait > 0) {
         const res = getDelayedQueue().schedule({ action, strength, duration, toyId }, wait);
         if (!res.ok) {
-            logEvent('warn', `Delayed ${action} refused: ${res.reason}`, 'Delayed');
+            logEvent('warn', `[gen=${genTag()} cmd=${cmdId}] Delayed ${action} refused: ${res.reason}`, 'Delayed');
             return { code: 429, result: false, message: res.reason };
         }
         console.log(`[Lovense] Scheduled ${action} @ ${strength} for ${duration}s in ${wait}s`);
-        logEvent('info', `Scheduled ${action} @ ${strength} for ${duration}s in ${wait}s`, 'Delayed');
+        logEvent('info', `[gen=${genTag()} cmd=${cmdId}] Scheduled ${action} @ ${strength} for ${duration}s in ${wait}s${toyId ? ` toy=${toyId}` : ''}`, 'Delayed');
         if (settings.connectionMode === 'mock') {
             notify('info', `${action} @ Lvl ${strength} in ${wait}s`, 'Lovense Mock (Delayed)');
         }
         return { code: 200, result: true, scheduled: true, delay: wait };
     }
 
-    return sendLogged({ action, strength, duration, toyId });
+    return sendLogged({ action, strength, duration, toyId }, label, cmdId);
 }
 
 function parseAttributes(attrString) {
@@ -611,30 +695,41 @@ function registerParserHook(lovenseClient) {
         return null;
     }
 
-    function executeFallbackCommand(commandData) {
+    function executeFallbackCommand(commandData, source = 'parser') {
         const prefix = isMock() ? '[Lovense Mock Parser]' : '[Lovense Parser]';
+        const cmdId = nextCmdId();
 
-        let action = commandData.action || 'Vibrate';
+        const rawAction = commandData.action;
+        let action = rawAction || 'Vibrate';
         if (String(action).toLowerCase() === 'random') {
             action = 'Vibrate';
         }
 
         // Ferri safety: HARD CAP 3 (also rescales legacy 1-20 / hallucinated 1-100 values).
-        const strength = clampStrength(commandData.strength, 1);
+        const rawStrength = commandData.strength;
+        const strength = clampStrength(rawStrength, 1);
         const rawDuration = commandData.duration_sec !== undefined ? commandData.duration_sec : commandData.duration;
         const duration = clampDuration(rawDuration, 5);
-        const delay = clampDelay(commandData.delay);
+        const rawDelay = commandData.delay;
+        const delay = clampDelay(rawDelay);
 
         // Only target a specific toy when the model named one. (Never invent a mock ID for a real device.)
         const toyId = commandData.toyId || commandData.device_id || null;
         const loop = (commandData.loop === true || commandData.loop === 'true') && delay === 0;
 
         console.warn(`${prefix} Executing: action=${action}, strength=${strength}, duration=${duration}s, toyId=${toyId}, loop=${loop}, delay=${delay}s`);
+        logEvent(
+            'info',
+            `[gen=${genTag()} cmd=${cmdId}] Parser(${source}) matched: action=${action}${rawAction !== action ? ` (raw=${JSON.stringify(rawAction)})` : ''}, strength=${strength}${rawStrength !== undefined && Number(rawStrength) !== strength ? ` (raw=${JSON.stringify(rawStrength)})` : ''}, duration=${duration}s${rawDuration !== undefined && Number(rawDuration) !== duration ? ` (raw=${JSON.stringify(rawDuration)})` : ''}, delay=${delay}s, loop=${loop}, toyId=${toyId || 'all'}`,
+            'Parser',
+        );
 
         if (isMock()) {
-            notify('info', 
+            notify(
+                'info',
                 `${action} @ Lvl ${strength} for ${duration}s${loop ? ' (loop)' : ''}${delay ? ` in ${delay}s` : ''}`,
                 'Lovense Mock (Parser)',
+                { log: false },
             );
         }
 
@@ -643,20 +738,29 @@ function registerParserHook(lovenseClient) {
             messageCommands.push({ action, strength, duration, toyId, loop });
         }
 
-        dispatchCommand({ action, strength, duration, toyId, delay })
-            .catch(e => console.error(`${prefix} Command failed:`, e));
+        dispatchCommand({ action, strength, duration, toyId, delay, cmdId, label: `Parser(${source})` })
+            .catch(e => {
+                console.error(`${prefix} Command failed:`, e);
+                logEvent('error', `[gen=${genTag()} cmd=${cmdId}] Parser(${source}) failed: ${e.message}`, 'Parser');
+            });
     }
 
     let lastProcessedText = "";
 
-    function processMessage(chatIndex) {
+    function processMessage(chatIndex, trigger = 'event') {
         const { chat } = stContext;
         const message = chat[chatIndex];
         if (!message || message.is_user) return;
 
         // Only act on messages produced by a live generation. Re-rendering history (chat load, swipes
         // browsing) must never replay old haptic commands.
-        if (!generationInFlight && Date.now() > generationGraceUntil) return;
+        const inGenWindow = generationInFlight || Date.now() <= generationGraceUntil;
+        if (!inGenWindow) {
+            if (typeof message.mes === 'string' && /(?:control_lovense_toy|"lovense"|```lovense)/i.test(message.mes)) {
+                logEvent('info', `[gen=${genTag()}] Parser(${trigger}) skipped msg#${chatIndex} outside_gen_window (len=${message.mes.length})`, 'Parser');
+            }
+            return;
+        }
 
         if (message.mes === lastProcessedText) {
             return;
@@ -667,20 +771,26 @@ function registerParserHook(lovenseClient) {
         if (!mes) return;
 
         console.log("[Lovense Parser] Processing text for commands:", mes);
+        logEvent('info', `[gen=${genTag()}] Parser(${trigger}) scanning msg#${chatIndex} (len=${mes.length})`, 'Parser');
+
+        let hits = 0;
+        let jsonBlocks = 0;
 
         // 1. Parse JSON blocks (handles both ```json and ```lovense blocks)
         const jsonBlockRegex = /```(?:json|lovense)\s*([\s\S]*?)\s*```/g;
         let match;
         while ((match = jsonBlockRegex.exec(mes)) !== null) {
+            jsonBlocks++;
             try {
                 const parsedData = JSON.parse(match[1]);
                 const command = searchForHapticCommand(parsedData);
                 if (command) {
                     console.warn("[Lovense Parser] Found haptic command inside JSON block:", command);
-                    executeFallbackCommand(command);
+                    hits++;
+                    executeFallbackCommand(command, 'json_block');
                 }
             } catch (e) {
-                // Ignore parsing errors for general json blocks (like the RPG tracker before it has a lovense key)
+                logEvent('warn', `[gen=${genTag()}] Parser(${trigger}) msg#${chatIndex} JSON block #${jsonBlocks} parse failed: ${e.message}`, 'Parser');
             }
         }
 
@@ -691,10 +801,14 @@ function registerParserHook(lovenseClient) {
                 const attrString = match[1];
                 const parsedAttrs = parseAttributes(attrString);
                 if (parsedAttrs && Object.keys(parsedAttrs).length > 0) {
-                    executeFallbackCommand(parsedAttrs);
+                    hits++;
+                    executeFallbackCommand(parsedAttrs, 'xml_tag');
+                } else {
+                    logEvent('warn', `[gen=${genTag()}] Parser(${trigger}) msg#${chatIndex} XML tag had no parsed attributes: ${attrString.slice(0, 120)}`, 'Parser');
                 }
             } catch (e) {
                 console.error("[Lovense Fallback] Failed to parse XML-style tag attributes:", e);
+                logEvent('warn', `[gen=${genTag()}] Parser(${trigger}) msg#${chatIndex} XML tag parse failed: ${e.message}`, 'Parser');
             }
         }
 
@@ -706,12 +820,18 @@ function registerParserHook(lovenseClient) {
                 const parsedAttrs = parseAttributes(argString);
                 if (parsedAttrs && (parsedAttrs.action || parsedAttrs.strength !== undefined)) {
                     console.warn("[Lovense Fallback] Found inline function call:", parsedAttrs);
-                    executeFallbackCommand(parsedAttrs);
+                    hits++;
+                    executeFallbackCommand(parsedAttrs, 'inline_call');
+                } else {
+                    logEvent('warn', `[gen=${genTag()}] Parser(${trigger}) msg#${chatIndex} inline call missing action/strength: ${argString.slice(0, 120)}`, 'Parser');
                 }
             } catch (e) {
                 console.error("[Lovense Fallback] Failed to parse inline function call:", e);
+                logEvent('warn', `[gen=${genTag()}] Parser(${trigger}) msg#${chatIndex} inline call parse failed: ${e.message}`, 'Parser');
             }
         }
+
+        logEvent('info', `[gen=${genTag()}] Parser(${trigger}) msg#${chatIndex} done: ${hits} command(s) extracted (jsonBlocks=${jsonBlocks})`, 'Parser');
     }
 
     // Redacted-secret handling must run BEFORE processMessage so lastProcessedText sees the final text.
@@ -723,31 +843,40 @@ function registerParserHook(lovenseClient) {
         if (count > 0) {
             message.mes = text;
             console.log(`[Lovense] Converted ${count} <redacted> secret(s) in message ${chatIndex}`);
+            logEvent('info', `[gen=${genTag()}] Converted ${count} <redacted> secret(s) in msg#${chatIndex}`, 'Unlock');
         }
     }
 
     eventSource.on(event_types.MESSAGE_RECEIVED, (chatIndex) => {
         convertRedactedInChat(chatIndex);
-        processMessage(chatIndex);
+        processMessage(chatIndex, 'MESSAGE_RECEIVED');
     });
 
     eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (chatIndex) => {
-        processMessage(chatIndex);
+        processMessage(chatIndex, 'CHARACTER_MESSAGE_RENDERED');
         enhanceRedactedInMessage(chatIndex);
     });
 
     // Clear command queue when new generation starts
-    eventSource.on(event_types.GENERATION_STARTED, () => {
+    eventSource.on(event_types.GENERATION_STARTED, (genType, _opts, dryRun) => {
+        activeGenId = ++generationSeq;
         generationInFlight = true;
         messageCommands = [];
+        lastProcessedText = "";
         console.log('[Lovense] Generation started - cleared command queue');
+        logEvent('info', `[gen=${genTag()}] Generation started (type=${genType || 'normal'}${dryRun ? ', dryRun=true' : ''}) — cleared command queue`, 'Generation');
     });
 
     const onGenerationFinished = () => {
         generationInFlight = false;
         generationGraceUntil = Date.now() + 3000;
     };
-    if (event_types.GENERATION_STOPPED) eventSource.on(event_types.GENERATION_STOPPED, onGenerationFinished);
+    if (event_types.GENERATION_STOPPED) {
+        eventSource.on(event_types.GENERATION_STOPPED, () => {
+            onGenerationFinished();
+            logEvent('info', `[gen=${genTag()}] Generation stopped (grace=3s, commandsSeen=${messageCommands.length})`, 'Generation');
+        });
+    }
 
     // Start looping when generation completes — only if loop=true commands exist.
     // NOTE: this must NOT send a device Stop for fire-once commands, or every command would be cut off
@@ -755,20 +884,36 @@ function registerParserHook(lovenseClient) {
     eventSource.on(event_types.GENERATION_ENDED, () => {
         onGenerationFinished();
         const loopCount = messageCommands.filter(c => c.loop === true).length;
-        console.log('[Lovense] Generation ended -', messageCommands.length, 'commands seen,', loopCount, 'loop=true');
         const wasLooping = isLooping;
+        console.log('[Lovense] Generation ended -', messageCommands.length, 'commands seen,', loopCount, 'loop=true');
+        logEvent('info', `[gen=${genTag()}] Generation ended (commandsSeen=${messageCommands.length}, loopCommands=${loopCount}, wasLooping=${wasLooping})`, 'Generation');
         clearLoopState();
         if (loopCount > 0) {
             startLoopingCommands();
         } else if (wasLooping && client) {
-            client.sendCommand({ action: 'Stop', strength: 0, duration: 0 })
+            sendLogged({ action: 'Stop', strength: 0, duration: 0 }, 'Post-loop Stop', nextCmdId())
                 .catch(e => console.warn('[Lovense] Stop after loop failed:', e));
         }
     });
 
+    if (event_types.TOOL_CALLS_PERFORMED) {
+        eventSource.on(event_types.TOOL_CALLS_PERFORMED, (payload) => {
+            const calls = Array.isArray(payload) ? payload : (payload?.toolCalls || []);
+            const names = Array.isArray(calls)
+                ? calls.map(c => c?.name || c?.function?.name || c?.toolName || 'unknown').filter(Boolean)
+                : [];
+            if (names.length > 0 || messageCommands.length > 0) {
+                logEvent('info', `[gen=${genTag()}] TOOL_CALLS_PERFORMED (tools=${names.join(',') || 'none'}, cmdsSeen=${messageCommands.length})`, 'Generation');
+            }
+        });
+    }
+
     // A delayed command must never leak into a different chat.
-    eventSource.on(event_types.CHAT_CHANGED, () => {
+    eventSource.on(event_types.CHAT_CHANGED, (chatFile) => {
+        logEvent('info', `[gen=${genTag()}] Chat changed${chatFile ? ` (${chatFile})` : ''} — cancelling pending activity`, 'Generation');
         cancelPendingActivity();
+        activeGenId = null;
+        lastProcessedText = "";
     });
 }
 
@@ -807,14 +952,15 @@ function enhanceRedactedInMessage(chatIndex) {
         const newSession = () => createUnlockSession({
             duration,
             start: async () => {
-                logEvent('info', `Haptic unlock started (${action} @ ${strength} for ${duration}s)`, 'Unlock');
-                const res = await dispatchCommand({ action, strength, duration });
+                const cmdId = nextCmdId();
+                logEvent('info', `[gen=${genTag()} cmd=${cmdId}] Haptic unlock started (${action} @ ${strength} for ${duration}s)`, 'Unlock');
+                const res = await dispatchCommand({ action, strength, duration, cmdId, label: 'Unlock' });
                 if (!(res?.code === 200 || res?.result === true)) {
                     throw new Error(res?.message || `device returned code ${res?.code}`);
                 }
             },
             stop: () => {
-                client.sendCommand({ action: 'Stop', strength: 0, duration: 0 })
+                sendLogged({ action: 'Stop', strength: 0, duration: 0 }, 'Unlock Stop', nextCmdId())
                     .catch(e => console.warn('[Lovense] Stop on unlock abort failed:', e));
             },
             onTick: n => {
@@ -887,41 +1033,46 @@ async function updateUI() {
         const newMode = e.target.value;
         console.warn('[Lovense UI] Connection Mode dropdown changed to:', newMode);
         settings.connectionMode = newMode;
-        logEvent('info', `Connection mode changed to ${newMode}`, 'Lovense');
+        logEvent('info', `Connection mode changed to ${newMode}`, 'Settings');
         toggleSettingsVisibility();
         saveSettingsDebounced();
 
         isDeviceOnline = null;
         startToyCachePolling();
-        await updateToyCache();
+        await updateToyCache({ forceLog: true });
     });
 
     window.$('#lovense_localPort').on('change', async (e) => {
         settings.localPort = e.target.value;
+        logEvent('info', `localPort changed to ${settings.localPort}`, 'Settings');
         saveSettingsDebounced();
         isDeviceOnline = null;
-        await updateToyCache();
+        await updateToyCache({ forceLog: true });
     });
 
     window.$('#lovense_localDomain').on('change', async (e) => {
         settings.localDomain = e.target.value;
+        logEvent('info', `localDomain changed to ${settings.localDomain}`, 'Settings');
         saveSettingsDebounced();
         isDeviceOnline = null;
-        await updateToyCache();
+        await updateToyCache({ forceLog: true });
     });
 
     window.$('#lovense_developerToken').on('change', (e) => {
         settings.developerToken = e.target.value;
+        logEvent('info', `developerToken updated (len=${settings.developerToken.length})`, 'Settings');
         saveSettingsDebounced();
     });
 
     window.$('#lovense_userId').on('change', (e) => {
         settings.userId = e.target.value;
+        logEvent('info', `userId updated (len=${settings.userId.length})`, 'Settings');
         saveSettingsDebounced();
     });
 
     window.$('#lovense_allowDelayedCommands').on('change', (e) => {
         settings.allowDelayedCommands = e.target.checked;
+        logEvent('info', `allowDelayedCommands=${settings.allowDelayedCommands}`, 'Settings');
         if (!settings.allowDelayedCommands) cancelPendingActivity();
         updateLovensePrompt();
         saveSettingsDebounced();
@@ -929,6 +1080,7 @@ async function updateUI() {
 
     window.$('#lovense_enableHapticUnlock').on('change', (e) => {
         settings.enableHapticUnlock = e.target.checked;
+        logEvent('info', `enableHapticUnlock=${settings.enableHapticUnlock}`, 'Settings');
         updateLovensePrompt();
         saveSettingsDebounced();
     });
@@ -936,6 +1088,7 @@ async function updateUI() {
     window.$('#lovense_toastTimeoutSec').on('change', (e) => {
         settings.toastTimeoutSec = clampToastSeconds(e.target.value);
         e.target.value = settings.toastTimeoutSec;
+        logEvent('info', `toastTimeoutSec=${settings.toastTimeoutSec}`, 'Settings');
         saveSettingsDebounced();
     });
 
@@ -950,6 +1103,8 @@ async function updateUI() {
             if (logWriter?.lastError) {
                 notify('error', `Could not write the log file: ${logWriter.lastError.message}`, 'Lovense');
             }
+        } else {
+            logEvent('info', 'Log file saving disabled', 'Log');
         }
     });
 
@@ -967,15 +1122,21 @@ async function updateUI() {
         saveSettingsDebounced();
     });
 
+    window.$('#lovense_customGuidelines').on('change', () => {
+        logEvent('info', `customGuidelines updated (chars=${settings.customGuidelines.length})`, 'Settings');
+    });
+
     window.$('#lovense_reset_guidelines').on('click', () => {
         settings.customGuidelines = defaultSettings.customGuidelines;
         window.$('#lovense_customGuidelines').val(settings.customGuidelines);
+        logEvent('info', `customGuidelines reset to default (chars=${settings.customGuidelines.length})`, 'Settings');
         updateLovensePrompt();
         saveSettingsDebounced();
     });
 
     window.$('#lovense_test_connection').on('click', async () => {
         console.warn('[Lovense UI] Test Connection clicked. Current mode:', settings.connectionMode);
+        logEvent('info', `Test Connection clicked (mode=${settings.connectionMode}, domain=${settings.localDomain}, port=${settings.localPort})`, 'UI');
         const statusEl = window.$('#lovense_connection_status');
         statusEl.text('Testing...');
         const result = await client.testConnection();
@@ -991,7 +1152,7 @@ async function updateUI() {
                 statusEl.text(`Status: Connected (${result.count} toys)`);
                 notify('success', `Lovense connected! Found ${result.count} toy(s).`);
             }
-            await updateToyCache();
+            await updateToyCache({ forceLog: true });
         } else {
             statusEl.text('Status: Disconnected');
             notify('error', `Connection failed: ${result.error}`);
@@ -999,7 +1160,7 @@ async function updateUI() {
     });
 
     window.$('#lovense_stop_all').on('click', () => {
-        stopEverything();
+        stopEverything('ui_stop_all');
         notify('success', 'All toys stopped; loops, delayed commands and unlocks cleared.', 'Lovense');
     });
 
@@ -1024,13 +1185,24 @@ function registerLovenseSlashCommands() {
                 ? unnamedArgs.map(String)
                 : String(unnamedArgs ?? '').trim().split(/\s+/).filter(Boolean);
             const action = String(parts[0] || '');
-            if (!action) return 'Usage: /lovense [action] [strength 0-3] [duration] [loop=true]';
+            if (!action) {
+                logEvent('warn', '[Slash] /lovense called without action', 'Slash');
+                return 'Usage: /lovense [action] [strength 0-3] [duration] [loop=true]';
+            }
+            const cmdId = nextCmdId();
+            const rawStrength = parts[1];
+            const rawDuration = parts[2];
             // Ferri safety: default 1 (tame), HARD CAP 3.
-            const strength = clampStrength(parts[1], 1);
-            const duration = clampDuration(parts[2], 5);
+            const strength = clampStrength(rawStrength, 1);
+            const duration = clampDuration(rawDuration, 5);
             const loop = String(parts[3] || '').toLowerCase() === 'true';
+            logEvent(
+                'info',
+                `[gen=${genTag()} cmd=${cmdId}] /lovense invoked: action=${action} strength=${strength}${rawStrength !== undefined && Number(rawStrength) !== strength ? ` (raw=${rawStrength})` : ''} duration=${duration}s${rawDuration !== undefined && Number(rawDuration) !== duration ? ` (raw=${rawDuration})` : ''} loop=${loop}`,
+                'Slash',
+            );
             try {
-                await dispatchCommand({ action, strength, duration });
+                await dispatchCommand({ action, strength, duration, cmdId, label: 'Slash' });
                 if (loop && action.toLowerCase() !== 'stop') {
                     messageCommands.push({ action, strength, duration, toyId: null, loop: true });
                     startLoopingCommands();
@@ -1038,6 +1210,7 @@ function registerLovenseSlashCommands() {
                 }
                 return `Lovense: ${action} @ ${strength} triggered (once).`;
             } catch (e) {
+                logEvent('error', `[gen=${genTag()} cmd=${cmdId}] /lovense failed: ${e.message}`, 'Slash');
                 return `Lovense Error: ${e.message}`;
             }
         },
@@ -1053,10 +1226,12 @@ function registerLovenseSlashCommands() {
         name: 'lovense-stop',
         helpString: 'Stop all Lovense toys and clear command loop',
         callback: async () => {
+            logEvent('info', `[gen=${genTag()}] /lovense-stop invoked`, 'Slash');
             try {
-                stopEverything();
+                stopEverything('slash_stop');
                 return 'Lovense: All toys stopped; loops, delayed commands and unlocks cleared.';
             } catch (e) {
+                logEvent('error', `[gen=${genTag()}] /lovense-stop failed: ${e.message}`, 'Slash');
                 return `Lovense Error: ${e.message}`;
             }
         },
@@ -1072,6 +1247,7 @@ function registerLovenseTools() {
     const { registerFunctionTool } = stContext;
     if (typeof registerFunctionTool !== 'function') {
         console.warn('[Lovense] registerFunctionTool is not available in this SillyTavern version.');
+        logEvent('warn', 'registerFunctionTool is not available in this SillyTavern version', 'Tool');
         return;
     }
     const isMock = () => settings.connectionMode === 'mock';
@@ -1112,11 +1288,24 @@ function registerLovenseTools() {
             required: ['action', 'strength', 'duration']
         },
         action: async ({ action, strength, duration, loop, delay, toyId }) => {
+            const cmdId = nextCmdId();
+            const startedAt = Date.now();
             // Ferri safety: HARD CAP 3 for ALL actions.
             const sanitizedStrength = clampStrength(strength, 1);
             const finalDuration = clampDuration(duration, 5);
             const finalDelay = clampDelay(delay);
             const wantLoop = loop === true && finalDelay === 0;
+
+            const clampedNotes = [];
+            if (strength !== undefined && Number(strength) !== sanitizedStrength) clampedNotes.push(`rawStrength=${JSON.stringify(strength)}`);
+            if (duration !== undefined && Number(duration) !== finalDuration) clampedNotes.push(`rawDuration=${JSON.stringify(duration)}`);
+            if (delay !== undefined && Number(delay) !== finalDelay) clampedNotes.push(`rawDelay=${JSON.stringify(delay)}`);
+            if (loop === true && finalDelay > 0) clampedNotes.push('loopIgnoredDueToDelay');
+            logEvent(
+                'info',
+                `[gen=${genTag()} cmd=${cmdId}] control_lovense_toy invoked: action=${action} strength=${sanitizedStrength} duration=${finalDuration}s loop=${wantLoop} delay=${finalDelay}s toyId=${toyId || 'all'}${clampedNotes.length ? ` (${clampedNotes.join(', ')})` : ''}`,
+                'ToolCall',
+            );
 
             // Track for post-generation replay ONLY if loop=true. Delayed commands never loop.
             if (finalDelay === 0) {
@@ -1128,7 +1317,7 @@ function registerLovenseTools() {
             }
             // Shown through notify() so it honours the notification-duration setting. (ST's own formatMessage
             // toast has a short fixed timeout, so formatMessage below returns '' to suppress it.) Not logged
-            // here: dispatchCommand logs the actual command result.
+            // here: ToolCall + dispatchCommand log the invocation and result.
             const isStop = String(action).toLowerCase() === 'stop';
             notify(
                 'info',
@@ -1140,19 +1329,67 @@ function registerLovenseTools() {
             );
 
             try {
-                const response = await dispatchCommand({ action, strength: sanitizedStrength, duration: finalDuration, toyId, delay: finalDelay });
-                return handleToolResponse(response, { action, strength: sanitizedStrength, duration: finalDuration });
+                const response = await dispatchCommand({
+                    action,
+                    strength: sanitizedStrength,
+                    duration: finalDuration,
+                    toyId,
+                    delay: finalDelay,
+                    cmdId,
+                    label: 'ToolCall',
+                });
+                const toolResultJson = handleToolResponse(response, { action, strength: sanitizedStrength, duration: finalDuration });
+                logEvent(
+                    'info',
+                    `[gen=${genTag()} cmd=${cmdId}] control_lovense_toy returning (${Date.now() - startedAt}ms): ${toolResultJson}`,
+                    'ToolReturn',
+                );
+                return toolResultJson;
             } catch (error) {
-                return JSON.stringify({
+                const errJson = JSON.stringify({
                     status: 'error',
                     message: error.message,
                     instruction: 'Device command failed. Do NOT retry control_lovense_toy — write your in-character prose reply to the user now.',
                 });
+                logEvent(
+                    'error',
+                    `[gen=${genTag()} cmd=${cmdId}] control_lovense_toy threw (${Date.now() - startedAt}ms): ${errJson}`,
+                    'ToolReturn',
+                );
+                return errJson;
             }
         },
         formatMessage: () => '', // suppress ST's short-lived toast; the action shows its own (see above)
         stealth: false
     });
+    logEvent('info', `Registered tool control_lovense_toy (isNativeSupported=${isNativeSupported})`, 'Tool');
+}
+
+function detachLifecycleFlush() {
+    if (pageHideHandler) {
+        window.removeEventListener?.('pagehide', pageHideHandler);
+        pageHideHandler = null;
+    }
+    if (visibilityChangeHandler) {
+        document?.removeEventListener?.('visibilitychange', visibilityChangeHandler);
+        visibilityChangeHandler = null;
+    }
+}
+
+function attachLifecycleFlush() {
+    detachLifecycleFlush();
+    pageHideHandler = () => {
+        if (isShutDown || !settings?.saveLogToFile || existingLogState !== 'ready') return;
+        logEvent('info', 'Page hiding — flushing log (keepalive)', 'Lovense');
+        logWriter?.flush({ keepalive: true });
+    };
+    visibilityChangeHandler = () => {
+        if (isShutDown || document?.visibilityState !== 'hidden') return;
+        if (!settings?.saveLogToFile || existingLogState !== 'ready') return;
+        logWriter?.flush({ keepalive: true });
+    };
+    window.addEventListener?.('pagehide', pageHideHandler);
+    document?.addEventListener?.('visibilitychange', visibilityChangeHandler);
 }
 
 /** Run async startup work after the app is ready, so the activate hook (5s timeout, blocking loader) stays fast. */
@@ -1176,23 +1413,34 @@ export async function onActivate() {
         if (!stContext) throw new Error("SillyTavern context not found.");
 
         settings = getSettings();
-        client = new LovenseClient(settings);
+        client = new LovenseClient(settings, {
+            onLog: (level, message, title) => logEvent(level, message, title),
+        });
         logWriter = new LogFileWriter({
             upload: uploadLog,
             isEnabled: () => settings.saveLogToFile && existingLogState === 'ready',
             onError: e => console.warn('[Lovense] Could not save log file:', e.message || e),
         });
-        logEvent('info', `Extension activated (mode=${settings.connectionMode})`, 'Lovense');
-
-        const isMock = () => settings.connectionMode === 'mock';
-        if (isMock) {
-            console.log('%c[Lovense] MOCK MODE ACTIVE - No real API calls will be made', 'color: #00e5ff; font-weight: bold; font-size: 14px;');
-            notify('info', 'Mock mode active. Simulated toys loaded, no real API calls.', 'Lovense Integration');
-        }
 
         // Informational only: this can change later (API switch / toggling function calling), so it never gates registration.
         isNativeSupported = stContext.isToolCallingSupported?.() ?? false;
         console.log(`[Lovense] Native Tool Calling currently supported: ${isNativeSupported}`);
+
+        const promptPositionName = extension_prompt_types.IN_PROMPT !== undefined ? 'IN_PROMPT' : 'IN_CHAT';
+        logEvent(
+            'info',
+            `Extension activated v=${EXTENSION_VERSION} (${CACHE_BUSTER}) mode=${settings.connectionMode} domain=${settings.localDomain} port=${settings.localPort} delayed=${Boolean(settings.allowDelayedCommands)} unlock=${Boolean(settings.enableHapticUnlock)} saveLog=${Boolean(settings.saveLogToFile)} nativeTools=${isNativeSupported} promptPos=${promptPositionName} hasDevToken=${Boolean(settings.developerToken)} hasUserId=${Boolean(settings.userId)}`,
+            'Lovense',
+        );
+        if (migratedLegacyGuidelines) {
+            logEvent('info', 'Auto-migrated legacy narration rule to CURRENT_NARRATION_RULE', 'Settings');
+        }
+
+        const isMock = () => settings.connectionMode === 'mock';
+        if (isMock()) {
+            console.log('%c[Lovense] MOCK MODE ACTIVE - No real API calls will be made', 'color: #00e5ff; font-weight: bold; font-size: 14px;');
+            notify('info', 'Mock mode active. Simulated toys loaded, no real API calls.', 'Lovense Integration');
+        }
 
         await updateUI();
         registerLovenseSlashCommands();
@@ -1204,11 +1452,13 @@ export async function onActivate() {
 
         updateLovensePrompt(); // Initial prompt injection (fallback text until the toy list arrives)
         startToyCachePolling();
+        attachLifecycleFlush();
 
         // Network work (toy list: up to 4s if Lovense Connect is down; saved log) must not hold up the loader.
         runWhenAppReady(async () => {
+            logEvent('info', 'APP_READY deferred startup running', 'Lovense');
             if (settings.saveLogToFile) await loadExistingLog();
-            await updateToyCache();
+            await updateToyCache({ forceLog: true });
         });
 
         console.log('Lovense Toy Integration activated successfully');
@@ -1223,11 +1473,14 @@ function shutdown(reason) {
     isShutDown = true;
     try {
         logEvent('info', `Extension ${reason}: stopping device and clearing pending activity`, 'Lovense');
+        detachLifecycleFlush();
         stopToyCachePolling();
-        stopEverything();
-        setExtensionPrompt(EXTENSION_PROMPT_TAG, '', extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+        stopEverything(reason);
+        const promptPosition = extension_prompt_types.IN_PROMPT ?? extension_prompt_types.IN_CHAT;
+        setExtensionPrompt(EXTENSION_PROMPT_TAG, '', promptPosition, 0, false, extension_prompt_roles.SYSTEM);
+        lastPromptLogKey = '';
         stContext.unregisterFunctionTool?.('control_lovense_toy');
-        logWriter?.flush();
+        logWriter?.flush({ keepalive: true });
     } catch (e) {
         console.warn(`[Lovense] Cleanup on ${reason} failed:`, e);
     }
@@ -1244,7 +1497,9 @@ export function onDelete() {
 export function onEnable() {
     if (!stContext || !settings) return; // not loaded yet; onActivate does the setup on the next page load
     isShutDown = false;
+    logEvent('info', 'Extension re-enabled', 'Lovense');
     registerLovenseTools();
     updateLovensePrompt();
     startToyCachePolling();
+    attachLifecycleFlush();
 }

@@ -1,9 +1,14 @@
 export class LovenseClient {
-    constructor(settings) {
+    constructor(settings, { onLog = null } = {}) {
         this.settings = settings;
+        this.onLog = typeof onLog === 'function' ? onLog : null;
         // A hung Lovense Connect app / network must not leave a command (or a haptic unlock) waiting forever.
         this.localTimeoutMs = 10000;
         this.serverTimeoutMs = 15000;
+    }
+
+    log(level, title, message) {
+        this.onLog?.(level, message, title);
     }
 
     /** fetch with an abort timeout. Rejects with a clear "timed out" error instead of hanging. */
@@ -53,7 +58,23 @@ export class LovenseClient {
         await new Promise(resolve => setTimeout(resolve, latency));
 
         console.log(`[Lovense Mock] Command executed successfully (simulated ${latency}ms latency)`);
-        return { code: 200, result: true, type: 'mock' };
+        this.log('info', 'Transport', `mode=mock action=${action} strength=${strength} duration=${duration}s toyId=${toyId || 'all'} simulatedLatencyMs=${latency}`);
+        return { code: 200, result: true, type: 'mock', latencyMs: latency };
+    }
+
+    buildCommandPayload(action, strength, duration, toyId) {
+        const lowerAction = String(action || '').toLowerCase();
+        const presets = ['pulse', 'wave', 'fireworks', 'earthquake'];
+        let payload;
+        if (presets.includes(lowerAction)) {
+            payload = { command: 'Preset', name: lowerAction, timeSec: duration, apiVer: 1 };
+        } else if (lowerAction === 'stop') {
+            payload = { command: 'Function', action: 'Stop', timeSec: 0, apiVer: 1 };
+        } else {
+            payload = { command: 'Function', action: `${action}:${strength}`, timeSec: duration, apiVer: 1 };
+        }
+        if (toyId) payload.toy = toyId;
+        return payload;
     }
 
     getLocalUrl(endpoint = '/command') {
@@ -77,78 +98,35 @@ export class LovenseClient {
         return `${protocol}//${domain}:${port}${endpoint}`;
     }
 
-    async sendLocalCommand(action, strength, duration, toyId) {
-        const url = this.getLocalUrl('/command');
-        const lowerAction = action.toLowerCase();
-        const presets = ['pulse', 'wave', 'fireworks', 'earthquake'];
-        
-        let payload;
-        if (presets.includes(lowerAction)) {
-            payload = {
-                command: "Preset",
-                name: lowerAction,
-                timeSec: duration,
-                apiVer: 1
-            };
-        } else if (lowerAction === 'stop') {
-            payload = {
-                command: "Function",
-                action: "Stop",
-                timeSec: 0,
-                apiVer: 1
-            };
-        } else {
-            payload = {
-                command: "Function",
-                action: `${action}:${strength}`,
-                timeSec: duration,
-                apiVer: 1
-            };
-        }
-
-        if (toyId) payload.toy = toyId;
-
+    async postJsonCommand(mode, url, payload, timeoutMs, sanitizedForLog = payload) {
+        this.log('info', 'Transport', `mode=${mode} POST ${url} payload=${JSON.stringify(sanitizedForLog)}`);
         const response = await this.fetchWithTimeout(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        }, this.localTimeoutMs);
-        return response.json();
+            body: JSON.stringify(payload),
+        }, timeoutMs);
+        const data = await response.json();
+        this.log(response.ok === false ? 'warn' : 'info', 'Transport', `mode=${mode} status=${response?.status ?? 'ok'} response=${JSON.stringify(data)}`);
+        return data;
+    }
+
+    async sendLocalCommand(action, strength, duration, toyId) {
+        const url = this.getLocalUrl('/command');
+        const payload = this.buildCommandPayload(action, strength, duration, toyId);
+        return this.postJsonCommand('local', url, payload, this.localTimeoutMs);
     }
 
     async sendServerCommand(action, strength, duration, toyId) {
         const url = 'https://api.lovense-api.com/api/lan/v2/command';
-        const lowerAction = action.toLowerCase();
-        const presets = ['pulse', 'wave', 'fireworks', 'earthquake'];
-        
-        let payload = {
+        const base = this.buildCommandPayload(action, strength, duration, toyId);
+        const payload = {
             token: this.settings.developerToken,
             uid: this.settings.userId,
-            apiVer: 1
+            ...base,
         };
-
-        if (presets.includes(lowerAction)) {
-            payload.command = "Preset";
-            payload.name = lowerAction;
-            payload.timeSec = duration;
-        } else if (lowerAction === 'stop') {
-            payload.command = "Function";
-            payload.action = "Stop";
-            payload.timeSec = 0;
-        } else {
-            payload.command = "Function";
-            payload.action = `${action}:${strength}`;
-            payload.timeSec = duration;
-        }
-
-        if (toyId) payload.toy = toyId;
-
-        const response = await this.fetchWithTimeout(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        }, this.serverTimeoutMs);
-        return response.json();
+        // Never write developerToken to logs.
+        const safeLogPayload = { ...base, uid: this.settings.userId ? '***' : '' };
+        return this.postJsonCommand('server', url, payload, this.serverTimeoutMs, safeLogPayload);
     }
 
     async getToys() {
