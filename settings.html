@@ -10,16 +10,13 @@
                     <span data-i18n="Connection Mode">Connection Mode</span>
                 </label>
                 <select id="lovense_connectionMode">
-                    <option value="local" {{#if (eq connectionMode 'local' )}}selected{{/if}}>Local PC/Mac Connect
-                    </option>
-                    <option value="server" {{#if (eq connectionMode 'server' )}}selected{{/if}}>Server Cloud API
-                    </option>
-                    <option value="mock" {{#if (eq connectionMode 'mock' )}}selected{{/if}}>Mock (Testing)</option>
+                    <option value="local">Local PC/Mac Connect</option>
+                    <option value="server">Server Cloud API</option>
+                    <option value="mock">Mock (Testing)</option>
                 </select>
             </div>
 
-            <div id="lovense_local_settings"
-                class="settings-group {{#unless (eq connectionMode 'local')}}hidden{{/unless}}">
+            <div id="lovense_local_settings" class="settings-group hidden">
                 <label for="lovense_localPort">
                     <span data-i18n="Local Port">Local Port</span>
                 </label>
@@ -32,7 +29,7 @@
                     placeholder="127-0-0-1.lovense.club" />
             </div>
 
-            <div id="lovense_server_settings" class="settings-group {{#unless (eq connectionMode 'server')}}hidden{{/unless}}">
+            <div id="lovense_server_settings" class="settings-group hidden">
                 <label for="lovense_developerToken">
                     <span data-i18n="Developer Token">Developer Token</span>
                 </label>
@@ -49,8 +46,7 @@
                 </div>
             </div>
 
-            <div id="lovense_mock_settings"
-                class="settings-group {{#unless (eq connectionMode 'mock')}}hidden{{/unless}}">
+            <div id="lovense_mock_settings" class="settings-group hidden">
                 <div class="mock-info-banner">
                     <strong>Mock Mode Active</strong>
                     <p>A simulated toy is loaded. No real API calls are made.</p>

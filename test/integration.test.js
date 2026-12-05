@@ -39,10 +39,24 @@ function buildModuleSource() {
     swap("'/scripts/slash-commands/SlashCommand.js'", `'${stubUrl(stubs.cmd)}'`);
     swap("'/scripts/slash-commands/SlashCommandArgument.js'", `'${stubUrl(stubs.arg)}'`);
     swap("'/script.js'", `'${stubUrl(stubs.script)}'`);
-    swap("'./lovense-client.js?v=18'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
-    swap("'./log-utils.js?v=18'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
-    swap("'./haptic-utils.js?v=18'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
+    swap("'./lovense-client.js?v=19'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
+    swap("'./log-utils.js?v=19'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
+    swap("'./haptic-utils.js?v=19'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
     return src;
+}
+
+const settingsTemplateHtml = readFileSync(new URL('./settings.html', root), 'utf8');
+
+function renderSettingsLikeSillyTavern(data) {
+    // Emulates SillyTavern's Handlebars + helperMissing (no built-in `eq` helper; unknown helpers return truthy `{{name}}`).
+    return settingsTemplateHtml
+        .replace(/\{\{#(if|unless)\s+\(([^\s)]+)[^}]*\)\}\}([\s\S]*?)\{\{\/\1\}\}/g, (_, kind, helper, body) => {
+            const val = `{{${helper}}}`; // truthy, just like ST's helperMissing
+            return (kind === 'if' ? Boolean(val) : !val) ? body : '';
+        })
+        .replace(/\{\{#if\s+([a-zA-Z0-9_]+)\}\}([\s\S]*?)\{\{\/if\}\}/g, (_, key, body) => (data[key] ? body : ''))
+        .replace(/\{\{#unless\s+([a-zA-Z0-9_]+)\}\}([\s\S]*?)\{\{\/unless\}\}/g, (_, key, body) => (!data[key] ? body : ''))
+        .replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_, key) => String(data[key] ?? ''));
 }
 
 let counter = 0;
@@ -98,21 +112,7 @@ async function boot({ settings = {}, nativeTools = true, existingLog = null, exi
         registerFunctionTool: t => { tools[t.name] = t; stats.registers++; },
         unregisterFunctionTool: n => { stats.unregistered.push(n); delete tools[n]; },
         saveSettingsDebounced() {},
-        renderExtensionTemplateAsync: async () => `
-            <div class="lovense-integration-settings">
-              <select id="lovense_connectionMode"></select>
-              <input id="lovense_localPort"><input id="lovense_localDomain">
-              <input id="lovense_developerToken"><input id="lovense_userId">
-              <input type="checkbox" id="lovense_allowDelayedCommands">
-              <input type="checkbox" id="lovense_enableHapticUnlock">
-              <input type="number" id="lovense_toastTimeoutSec"><input type="checkbox" id="lovense_saveLogToFile">
-              <button id="lovense_download_log"></button><button id="lovense_clear_log"></button>
-              <span id="lovense_pending_count">0</span>
-              <textarea id="lovense_customGuidelines"></textarea>
-              <button id="lovense_reset_guidelines"></button><button id="lovense_test_connection"></button>
-              <button id="lovense_stop_all"></button><div id="lovense_connection_status"></div>
-              <div id="lovense_local_settings"></div><div id="lovense_server_settings"></div><div id="lovense_mock_settings"></div>
-            </div>`,
+        renderExtensionTemplateAsync: async (_ext, _tpl, data) => renderSettingsLikeSillyTavern(data),
     };
     dom.window.SillyTavern = { getContext: () => ctx };
 
@@ -587,4 +587,51 @@ test('hooks before activation are harmless no-ops', async () => {
     writeFileSync(tmpPath, buildModuleSource());
     const fresh = await import(`${tmpPath.href}?n=${++counter}`);
     assert.doesNotThrow(() => { fresh.onDisable(); fresh.onDelete(); fresh.onEnable(); });
+});
+
+test('settings UI: dropdown and visibility reflect saved connectionMode accurately for local, server, and mock', async () => {
+    assert.ok(!/\{\{[^}]*\(eq\b/.test(settingsTemplateHtml), 'settings.html must not rely on missing Handlebars eq helper');
+    assert.ok(!/<option[^>]*\bselected\b/i.test(settingsTemplateHtml), 'settings.html options must not hardcode selected');
+
+    for (const mode of ['local', 'server', 'mock']) {
+        const { dom } = await boot({ settings: { connectionMode: mode } });
+        const $ = dom.window.$;
+        assert.equal($('#lovense_connectionMode').val(), mode, `dropdown must match ${mode}`);
+        assert.equal($('#lovense_local_settings').hasClass('hidden'), mode !== 'local');
+        assert.equal($('#lovense_server_settings').hasClass('hidden'), mode !== 'server');
+        assert.equal($('#lovense_mock_settings').hasClass('hidden'), mode !== 'mock');
+    }
+});
+
+test('settings UI: switching connectionMode to mock updates parser hook without reload', async () => {
+    const { ctx, dom, sent, emit, toasts } = await boot({ settings: { connectionMode: 'local' } });
+    const $ = dom.window.$;
+    assert.equal($('#lovense_connectionMode').val(), 'local');
+
+    $('#lovense_connectionMode').val('mock').trigger('change');
+    await new Promise(r => setImmediate(r));
+    assert.equal(ctx.extensionSettings.lovense_integration.connectionMode, 'mock');
+    assert.equal($('#lovense_mock_settings').hasClass('hidden'), false);
+
+    await emit('gen_start');
+    ctx.chat[0] = { is_user: false, mes: '<call:control_lovense_toy action="Pulse" strength="1" duration="5"/>' };
+    await emit('msg_recv', 0);
+
+    assert.equal(sent.length, 0, 'mock mode after switching must not make real HTTP calls');
+    assert.ok(toasts.some(t => t.title === 'Lovense Mock (Parser)'), 'parser hook must reflect live mode switch');
+});
+
+test('log file: clearing the log uploads non-empty content so ST does not 400 and switch to .txt', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    try {
+        const { dom, uploads, flush } = await bootLog({ settings: { saveLogToFile: true } });
+        await tickAsync(2100);
+        const $ = dom.window.$;
+        $('#lovense_clear_log').trigger('click');
+        await flush();
+        const last = uploads.at(-1);
+        assert.equal(last.name, 'lovense-integration.log');
+        assert.ok(Buffer.from(last.text, 'utf8').toString('base64').length > 0);
+        assert.equal(last.text.trim(), '');
+    } finally { mock.timers.reset(); }
 });
