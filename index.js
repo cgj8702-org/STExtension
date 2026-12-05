@@ -1,12 +1,12 @@
 // @ts-nocheck
-import { LovenseClient } from './lovense-client.js?v=19';
+import { LovenseClient } from './lovense-client.js?v=20';
 import {
     clampStrength, clampDuration, clampDelay,
     convertRedactedTags, DelayedCommandQueue, createUnlockSession,
-} from './haptic-utils.js?v=19';
+} from './haptic-utils.js?v=20';
 import {
     clampToastSeconds, toastOptions, toastrMethod, formatLogLine, toBase64Utf8, LogFileWriter, DEFAULT_TOAST_SECONDS,
-} from './log-utils.js?v=19';
+} from './log-utils.js?v=20';
 import { SlashCommandParser } from '/scripts/slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '/scripts/slash-commands/SlashCommand.js';
 import { SlashCommandArgument, ARGUMENT_TYPE } from '/scripts/slash-commands/SlashCommandArgument.js';
@@ -19,6 +19,9 @@ const EXTENSION_PROMPT_TAG = 'lovense_control';
 const TOY_CAPABILITIES = {
     'ferri': ['vibrate']
 };
+
+const LEGACY_NARRATION_RULE = 'NARRATION RULE (no silent buzzing): ALWAYS write in-character prose in the SAME response as the tool call — describe what your character does/says while the sensation hits. NEVER emit a tool call with empty text. After the tool result returns, continue the scene (reaction, dialogue, escalation) instead of ending your turn.';
+const CURRENT_NARRATION_RULE = "NARRATION & ONE-CALL RULE: Call 'control_lovense_toy' AT MOST ONCE per user turn to trigger or adjust the device. Once the tool result returns, DO NOT call 'control_lovense_toy' again — immediately write your in-character prose reply describing the sensation and continuing the scene. (If your model cannot output prose and a tool call in the same message, wait for the tool result and write your prose reply then.)";
 
 const defaultSettings = Object.freeze({
     connectionMode: 'local',
@@ -43,7 +46,7 @@ TAME AGENCY — how to behave:
 
 Looping: each command fires ONCE by default. Only set loop=true if the user asked for continuous/repeating stimulation or the scene explicitly needs it (e.g. "keep it going", "don't stop"). Looping replays until Stop — use sparingly.
 
-NARRATION RULE (no silent buzzing): ALWAYS write in-character prose in the SAME response as the tool call — describe what your character does/says while the sensation hits. NEVER emit a tool call with empty text. After the tool result returns, continue the scene (reaction, dialogue, escalation) instead of ending your turn.
+${CURRENT_NARRATION_RULE}
 
 Tool Invocation:
 Call 'control_lovense_toy' with: action ('Vibrate', 'Pulse', 'Wave', 'Fireworks', 'Earthquake', or 'Stop'), strength (0-3, default 1), duration (1-60 seconds, default 5), loop (false by default, true only when continuous play was requested).
@@ -178,7 +181,7 @@ function downloadLog() {
 }
 
 function getSettings() {
-    const { extensionSettings } = stContext;
+    const { extensionSettings, saveSettingsDebounced } = stContext;
     if (!extensionSettings[MODULE_NAME]) {
         extensionSettings[MODULE_NAME] = structuredClone(defaultSettings);
     }
@@ -186,6 +189,13 @@ function getSettings() {
         if (!Object.hasOwn(extensionSettings[MODULE_NAME], key)) {
             extensionSettings[MODULE_NAME][key] = defaultSettings[key];
         }
+    }
+    // Upgrade the verbatim old narration rule (which caused reasoning models to loop tool calls trying to attach prose).
+    if (typeof extensionSettings[MODULE_NAME].customGuidelines === 'string'
+        && extensionSettings[MODULE_NAME].customGuidelines.includes(LEGACY_NARRATION_RULE)) {
+        extensionSettings[MODULE_NAME].customGuidelines = extensionSettings[MODULE_NAME].customGuidelines
+            .replace(LEGACY_NARRATION_RULE, CURRENT_NARRATION_RULE);
+        saveSettingsDebounced?.();
     }
     return extensionSettings[MODULE_NAME];
 }
@@ -423,10 +433,11 @@ function updateLovensePrompt() {
     if (!stContext || !settings || isShutDown) return;
 
     const prompt = generateDynamicPrompt();
+    const promptPosition = extension_prompt_types.IN_PROMPT ?? extension_prompt_types.IN_CHAT;
     setExtensionPrompt(
         EXTENSION_PROMPT_TAG,
         prompt,
-        extension_prompt_types.IN_CHAT,
+        promptPosition,
         0,
         false,
         extension_prompt_roles.SYSTEM
@@ -434,14 +445,32 @@ function updateLovensePrompt() {
 }
 
 
-function handleToolResponse(apiResponse) {
+function handleToolResponse(apiResponse, { action, strength, duration } = {}) {
+    const doneNote = 'Command already executed for this turn. Do NOT call control_lovense_toy again — write your in-character prose reply to the user now.';
     if (apiResponse.scheduled) {
-        return JSON.stringify({ status: 'scheduled', delay_seconds: apiResponse.delay });
+        return JSON.stringify({
+            status: 'scheduled',
+            delay_seconds: apiResponse.delay,
+            action,
+            strength,
+            duration,
+            instruction: doneNote,
+        });
     }
     if (apiResponse.code === 200 || apiResponse.result === true) {
-        return JSON.stringify({ status: 'success' });
+        return JSON.stringify({
+            status: 'success',
+            action,
+            strength,
+            duration,
+            instruction: doneNote,
+        });
     }
-    return JSON.stringify({ status: 'error', code: apiResponse.code });
+    return JSON.stringify({
+        status: 'error',
+        code: apiResponse.code,
+        instruction: 'Device command failed. Do NOT retry control_lovense_toy — write your in-character prose reply to the user now.',
+    });
 }
 
 function getDelayedQueue() {
@@ -1050,7 +1079,7 @@ function registerLovenseTools() {
     registerFunctionTool({
         name: 'control_lovense_toy',
         displayName: 'Control Lovense Toy',
-        description: 'Trigger, adjust, or stop gentle haptic feedback on the user\'s Ferri WHILE you narrate the scene in prose. Fires ONCE by default — only set loop=true if the user explicitly asked for continuous play. Always write in-character text alongside the call (never call with empty text), then continue the scene after the result. Keep strength 0-3 (default 1), stop immediately on any stop cue. Optional delay (seconds) schedules the command for later, but is only honoured if the user enabled delayed commands.',
+        description: 'Trigger, adjust, or stop gentle haptic feedback on the user\'s Ferri. Call AT MOST ONCE per user turn; once the tool result returns, do not call it again — immediately write your in-character prose reply continuing the scene. Fires ONCE by default — only set loop=true if the user explicitly asked for continuous play. Keep strength 0-3 (default 1), stop immediately on any stop cue. Optional delay (seconds) schedules the command for later, but is only honoured if the user enabled delayed commands.',
         parameters: {
             type: 'object',
             properties: {
@@ -1112,9 +1141,13 @@ function registerLovenseTools() {
 
             try {
                 const response = await dispatchCommand({ action, strength: sanitizedStrength, duration: finalDuration, toyId, delay: finalDelay });
-                return handleToolResponse(response);
+                return handleToolResponse(response, { action, strength: sanitizedStrength, duration: finalDuration });
             } catch (error) {
-                return JSON.stringify({ status: "error", message: error.message });
+                return JSON.stringify({
+                    status: 'error',
+                    message: error.message,
+                    instruction: 'Device command failed. Do NOT retry control_lovense_toy — write your in-character prose reply to the user now.',
+                });
             }
         },
         formatMessage: () => '', // suppress ST's short-lived toast; the action shows its own (see above)

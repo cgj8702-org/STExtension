@@ -24,7 +24,7 @@ const stubs = {
     cmd: `export const SlashCommand = { fromProps: p => p };`,
     arg: `export const SlashCommandArgument = { fromProps: p => p }; export const ARGUMENT_TYPE = { STRING: 's', NUMBER: 'n' };`,
     script: `export const prompts = []; export const setExtensionPrompt = (...a) => prompts.push(a);
-             export const extension_prompt_types = { IN_CHAT: 1 }; export const extension_prompt_roles = { SYSTEM: 0 };
+             export const extension_prompt_types = { IN_PROMPT: 0, IN_CHAT: 1 }; export const extension_prompt_roles = { SYSTEM: 0 };
              export const getRequestHeaders = () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'test' });`,
 };
 const stubUrl = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
@@ -39,9 +39,9 @@ function buildModuleSource() {
     swap("'/scripts/slash-commands/SlashCommand.js'", `'${stubUrl(stubs.cmd)}'`);
     swap("'/scripts/slash-commands/SlashCommandArgument.js'", `'${stubUrl(stubs.arg)}'`);
     swap("'/script.js'", `'${stubUrl(stubs.script)}'`);
-    swap("'./lovense-client.js?v=19'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
-    swap("'./log-utils.js?v=19'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
-    swap("'./haptic-utils.js?v=19'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
+    swap("'./lovense-client.js?v=20'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
+    swap("'./log-utils.js?v=20'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
+    swap("'./haptic-utils.js?v=20'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
     return src;
 }
 
@@ -634,4 +634,36 @@ test('log file: clearing the log uploads non-empty content so ST does not 400 an
         assert.ok(Buffer.from(last.text, 'utf8').toString('base64').length > 0);
         assert.equal(last.text.trim(), '');
     } finally { mock.timers.reset(); }
+});
+
+test('prompt placement: uses IN_PROMPT (0) so instructions never appear after tool results', async () => {
+    await boot();
+    const calls = (await import(stubUrl(stubs.script))).prompts;
+    const latest = calls.at(-1);
+    assert.equal(latest[0], 'lovense_control');
+    assert.equal(latest[2], 0, 'must inject at IN_PROMPT (0), not IN_CHAT depth 0 after tool results');
+});
+
+test('tool response: includes stop-calling instruction so reasoning models narrate instead of looping', async () => {
+    const { tools } = await boot({ settings: { connectionMode: 'mock' } });
+    const parsed = JSON.parse(await tools.control_lovense_toy.action({ action: 'Pulse', strength: 2, duration: 8 }));
+    assert.equal(parsed.status, 'success');
+    assert.equal(parsed.action, 'Pulse');
+    assert.equal(parsed.strength, 2);
+    assert.equal(parsed.duration, 8);
+    assert.match(parsed.instruction, /Do NOT call control_lovense_toy again/i);
+});
+
+test('guidelines migration: upgrades saved legacy NARRATION RULE while leaving custom guidelines untouched', async () => {
+    const legacy = 'Custom header\n\nNARRATION RULE (no silent buzzing): ALWAYS write in-character prose in the SAME response as the tool call — describe what your character does/says while the sensation hits. NEVER emit a tool call with empty text. After the tool result returns, continue the scene (reaction, dialogue, escalation) instead of ending your turn.\n\nCustom footer';
+    const { ctx } = await boot({ settings: { customGuidelines: legacy } });
+    const migrated = ctx.extensionSettings.lovense_integration.customGuidelines;
+    assert.ok(migrated.startsWith('Custom header\n\n'));
+    assert.ok(migrated.endsWith('\n\nCustom footer'));
+    assert.ok(!migrated.includes('NEVER emit a tool call with empty text'));
+    assert.match(migrated, /AT MOST ONCE per user turn/);
+
+    const bespoke = 'My completely custom rules';
+    const { ctx: ctx2 } = await boot({ settings: { customGuidelines: bespoke } });
+    assert.equal(ctx2.extensionSettings.lovense_integration.customGuidelines, bespoke);
 });
