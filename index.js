@@ -1,12 +1,12 @@
 // @ts-nocheck
-import { LovenseClient } from './lovense-client.js?v=18';
+import { LovenseClient } from './lovense-client.js?v=19';
 import {
     clampStrength, clampDuration, clampDelay,
     convertRedactedTags, DelayedCommandQueue, createUnlockSession,
-} from './haptic-utils.js?v=18';
+} from './haptic-utils.js?v=19';
 import {
     clampToastSeconds, toastOptions, toastrMethod, formatLogLine, toBase64Utf8, LogFileWriter, DEFAULT_TOAST_SECONDS,
-} from './log-utils.js?v=18';
+} from './log-utils.js?v=19';
 import { SlashCommandParser } from '/scripts/slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '/scripts/slash-commands/SlashCommand.js';
 import { SlashCommandArgument, ARGUMENT_TYPE } from '/scripts/slash-commands/SlashCommandArgument.js';
@@ -107,10 +107,13 @@ function notify(level, message, title = 'Lovense', { log = true } = {}) {
 
 /** Write the whole log through SillyTavern's user-files API (overwrites; lands in <user>/user/files/). */
 async function uploadLog(text) {
+    // SillyTavern's /api/files/upload returns HTTP 400 if `data` is empty (e.g. after Clear log),
+    // which would falsely trip the .txt fallback and leave the old log intact.
+    const safeText = text === '' ? '\n' : text;
     const res = await fetch('/api/files/upload', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({ name: logFileName, data: toBase64Utf8(text) }),
+        body: JSON.stringify({ name: logFileName, data: toBase64Utf8(safeText) }),
     });
     if (!res.ok) {
         // Some SillyTavern builds forbid certain extensions; fall back to .txt once.
@@ -141,7 +144,7 @@ function loadExistingLog() {
                 if (res.ok) {
                     const text = await res.text();
                     if (/^\s*<(!doctype|html)/i.test(text)) continue; // an HTML fallback page, not our log
-                    logWriter?.prepend(text);
+                    if (text.trim()) logWriter?.prepend(text);
                     logFileName = name;
                     found = true;
                     break;
@@ -544,7 +547,7 @@ function registerParserHook(lovenseClient) {
         return;
     }
 
-    const isMock = settings.connectionMode === 'mock';
+    const isMock = () => settings.connectionMode === 'mock';
 
     function searchForHapticCommand(obj) {
         if (!obj || typeof obj !== 'object') return null;
@@ -580,7 +583,7 @@ function registerParserHook(lovenseClient) {
     }
 
     function executeFallbackCommand(commandData) {
-        const prefix = isMock ? '[Lovense Mock Parser]' : '[Lovense Parser]';
+        const prefix = isMock() ? '[Lovense Mock Parser]' : '[Lovense Parser]';
 
         let action = commandData.action || 'Vibrate';
         if (String(action).toLowerCase() === 'random') {
@@ -599,7 +602,7 @@ function registerParserHook(lovenseClient) {
 
         console.warn(`${prefix} Executing: action=${action}, strength=${strength}, duration=${duration}s, toyId=${toyId}, loop=${loop}, delay=${delay}s`);
 
-        if (isMock) {
+        if (isMock()) {
             notify('info', 
                 `${action} @ Lvl ${strength} for ${duration}s${loop ? ' (loop)' : ''}${delay ? ` in ${delay}s` : ''}`,
                 'Lovense Mock (Parser)',
@@ -845,10 +848,17 @@ async function updateUI() {
     console.log('[Lovense UI] Appending settings panel to container');
     container.append(settingsHtml);
 
+    const validModes = ['local', 'server', 'mock'];
+    if (!validModes.includes(settings.connectionMode)) {
+        settings.connectionMode = defaultSettings.connectionMode;
+    }
+    window.$('#lovense_connectionMode').val(settings.connectionMode);
+
     window.$('#lovense_connectionMode').on('change', async (e) => {
         const newMode = e.target.value;
         console.warn('[Lovense UI] Connection Mode dropdown changed to:', newMode);
         settings.connectionMode = newMode;
+        logEvent('info', `Connection mode changed to ${newMode}`, 'Lovense');
         toggleSettingsVisibility();
         saveSettingsDebounced();
 
@@ -1141,7 +1151,7 @@ export async function onActivate() {
         });
         logEvent('info', `Extension activated (mode=${settings.connectionMode})`, 'Lovense');
 
-        const isMock = settings.connectionMode === 'mock';
+        const isMock = () => settings.connectionMode === 'mock';
         if (isMock) {
             console.log('%c[Lovense] MOCK MODE ACTIVE - No real API calls will be made', 'color: #00e5ff; font-weight: bold; font-size: 14px;');
             notify('info', 'Mock mode active. Simulated toys loaded, no real API calls.', 'Lovense Integration');
