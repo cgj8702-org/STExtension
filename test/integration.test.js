@@ -39,9 +39,9 @@ function buildModuleSource() {
     swap("'/scripts/slash-commands/SlashCommand.js'", `'${stubUrl(stubs.cmd)}'`);
     swap("'/scripts/slash-commands/SlashCommandArgument.js'", `'${stubUrl(stubs.arg)}'`);
     swap("'/script.js'", `'${stubUrl(stubs.script)}'`);
-    swap("'./lovense-client.js?v=20'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
-    swap("'./log-utils.js?v=20'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
-    swap("'./haptic-utils.js?v=20'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
+    swap("'./lovense-client.js?v=21'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
+    swap("'./log-utils.js?v=21'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
+    swap("'./haptic-utils.js?v=21'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
     return src;
 }
 
@@ -394,8 +394,8 @@ test('log file: commands are written (debounced) with timestamps and levels', as
         await tickAsync(2100);
         assert.equal(uploads.length, 1);
         assert.equal(uploads[0].name, 'lovense-integration.log');
-        assert.match(uploads[0].text, /\d{4}-\d\d-\d\dT[\d:.]+Z \[INFO\] Command: Vibrate @ 3 for 5s -> ok/);
-        assert.match(uploads[0].text, /\[INFO\] Stop: Stop @ 0/);
+        assert.match(uploads[0].text, /\d{4}-\d\d-\d\dT[\d:.]+Z \[INFO\] ToolCall: \[gen=none cmd=c1\] mode=local Vibrate @ 3 for 5s -> ok/);
+        assert.match(uploads[0].text, /\[INFO\] Stop: \[gen=none cmd=c2\] mode=local Stop @ 0 for 0s -> ok/);
         assert.match(uploads[0].text, /Extension activated/);
     } finally { mock.timers.reset(); }
 });
@@ -426,7 +426,7 @@ test('log file: existing history is preserved and written first', async () => {
         await tools.control_lovense_toy.action({ action: 'Vibrate', strength: 1, duration: 5 });
         await tickAsync(2100);
         assert.ok(uploads.at(-1).text.startsWith('OLD HISTORY LINE\n'));
-        assert.match(uploads.at(-1).text, /Command: Vibrate @ 1/);
+        assert.match(uploads.at(-1).text, /ToolCall: \[gen=none cmd=c1\] mode=local Vibrate @ 1 for 5s -> ok/);
     } finally { mock.timers.reset(); }
 });
 
@@ -666,4 +666,142 @@ test('guidelines migration: upgrades saved legacy NARRATION RULE while leaving c
     const bespoke = 'My completely custom rules';
     const { ctx: ctx2 } = await boot({ settings: { customGuidelines: bespoke } });
     assert.equal(ctx2.extensionSettings.lovense_integration.customGuidelines, bespoke);
+});
+
+test('onActivate: local and server modes never log or toast Mock mode active', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    try {
+        for (const mode of ['local', 'server']) {
+            const { toasts, uploads } = await bootLog({ settings: { connectionMode: mode, saveLogToFile: true } });
+            await tickAsync(2100);
+            assert.equal(
+                toasts.some(t => t.message.includes('Mock mode active')),
+                false,
+                `${mode} mode must not show Mock mode toast`,
+            );
+            const logText = uploads.at(-1).text;
+            assert.match(logText, new RegExp(`Extension activated v=1\\.1\\.4 \\(v=21\\) mode=${mode}`));
+            assert.ok(!logText.includes('Mock mode active'), `${mode} mode must not log Mock mode active`);
+        }
+    } finally { mock.timers.reset(); }
+});
+
+test('verbose log: correlates genId/cmdId across tool call, parser, generation, transport, and never logs secrets', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() });
+    try {
+        const secretToken = 'dev-secret-xyz-987';
+        const secretUser = 'user-secret-456';
+        const { tools, ctx, dom, emit, uploads } = await bootLog({
+            settings: {
+                connectionMode: 'local',
+                saveLogToFile: true,
+                developerToken: secretToken,
+                userId: secretUser,
+            },
+        });
+
+        await emit('gen_start');
+        await tools.control_lovense_toy.action({ action: 'Pulse', strength: 9, duration: 5 });
+
+        ctx.chat[0] = {
+            is_user: false,
+            mes: '```json\n{invalid json\n```\n<call:control_lovense_toy action="Wave" strength="2" duration="4"/>',
+        };
+        await emit('msg_recv', 0);
+        await emit('gen_end');
+
+        // Advance past the 3s post-generation grace window and verify command-bearing history render is logged as skipped
+        mock.timers.tick(4000);
+        ctx.chat[1] = {
+            is_user: false,
+            mes: '<call:control_lovense_toy action="Vibrate" strength="1" duration="5"/>',
+        };
+        await emit('char_render', 1);
+
+        // Secret setting edits log only lengths, never values
+        dom.window.$('#lovense_developerToken').val('new-secret-abc-123').trigger('change');
+        dom.window.$('#lovense_userId').val('new-user-789').trigger('change');
+
+        await tickAsync(2100);
+        const logText = uploads.at(-1).text;
+
+        assert.match(logText, /\[INFO\] Generation: \[gen=1\] Generation started/);
+        assert.match(logText, /\[INFO\] ToolCall: \[gen=1 cmd=c1\] control_lovense_toy invoked: action=Pulse strength=3 duration=5s loop=false delay=0s toyId=all \(rawStrength=9\)/);
+        assert.match(logText, /\[INFO\] Transport: mode=local POST https:\/\/127-0-0-1\.lovense\.club:30010\/command payload=/);
+        assert.match(logText, /\[INFO\] Transport: mode=local status=ok response=/);
+        assert.match(logText, /\[INFO\] ToolCall: \[gen=1 cmd=c1\] mode=local Pulse @ 3 for 5s -> ok/);
+        assert.match(logText, /\[INFO\] ToolReturn: \[gen=1 cmd=c1\] control_lovense_toy returning \(\d+ms\): \{"status":"success","action":"Pulse"/);
+        assert.match(logText, /\[WARN\] Parser: \[gen=1\] Parser\(MESSAGE_RECEIVED\) msg#0 JSON block #1 parse failed:/);
+        assert.match(logText, /\[INFO\] Parser: \[gen=1 cmd=c2\] Parser\(xml_tag\) matched: action=Wave, strength=2, duration=4s/);
+        assert.match(logText, /\[INFO\] Parser\(xml_tag\): \[gen=1 cmd=c2\] mode=local Wave @ 2 for 4s -> ok/);
+        assert.match(logText, /\[INFO\] Generation: \[gen=1\] Generation ended \(commandsSeen=2, loopCommands=0, wasLooping=false\)/);
+        assert.match(logText, /\[INFO\] Parser: \[gen=1\] Parser\(CHARACTER_MESSAGE_RENDERED\) skipped msg#1 outside_gen_window/);
+        assert.match(logText, /\[INFO\] Settings: developerToken updated \(len=18\)/);
+        assert.match(logText, /\[INFO\] Settings: userId updated \(len=12\)/);
+        assert.ok(!logText.includes(secretToken) && !logText.includes('new-secret-abc-123'), 'developerToken secret must never be logged');
+        assert.ok(!logText.includes(secretUser) && !logText.includes('new-user-789'), 'userId secret must never be logged');
+    } finally { mock.timers.reset(); }
+});
+
+test('verbose log: server transport redacts token and uid while logging payload details', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    try {
+        const secretToken = 'srv-token-do-not-log';
+        const secretUser = 'srv-uid-do-not-log';
+        const { tools, uploads } = await bootLog({
+            settings: {
+                connectionMode: 'server',
+                developerToken: secretToken,
+                userId: secretUser,
+                saveLogToFile: true,
+            },
+        });
+        await tools.control_lovense_toy.action({ action: 'Vibrate', strength: 2, duration: 6 });
+        await tickAsync(2100);
+        const logText = uploads.at(-1).text;
+        assert.match(logText, /Transport: mode=server POST https:\/\/api\.lovense-api\.com\/api\/lan\/v2\/command payload=/);
+        assert.match(logText, /"uid":"\*\*\*"/);
+        assert.ok(!logText.includes(secretToken), 'server developerToken must never be logged');
+        assert.ok(!logText.includes(secretUser), 'server userId must never be logged');
+    } finally { mock.timers.reset(); }
+});
+
+test('onDisable: clears IN_PROMPT (position 0) and detaches pagehide flush listener', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    try {
+        const { dom, mod, tools, uploads, flush } = await bootLog({ settings: { saveLogToFile: true } });
+        await tickAsync(2100);
+
+        const uploadInits = [];
+        const origFetch = globalThis.fetch;
+        globalThis.fetch = async (url, init = {}) => {
+            if (url === '/api/files/upload') uploadInits.push(Boolean(init.keepalive));
+            return origFetch(url, init);
+        };
+
+        // Mark log dirty before debounce fires, then verify pagehide flushes immediately with keepalive=true
+        await tools.control_lovense_toy.action({ action: 'Vibrate', strength: 1, duration: 5 });
+        const beforePageHide = uploads.length;
+        dom.window.dispatchEvent(new dom.window.Event('pagehide'));
+        await flush();
+        assert.equal(uploads.length, beforePageHide + 1, 'pagehide flushes dirty log immediately');
+        assert.equal(uploadInits.at(-1), true, 'pagehide flush uses keepalive: true');
+        assert.match(uploads.at(-1).text, /Page hiding — flushing log \(keepalive\)/);
+
+        // Disable extension and verify IN_PROMPT (position 0) was cleared
+        mod.onDisable();
+        await flush();
+        const { prompts } = await import(stubUrl(stubs.script));
+        const lastPromptCall = prompts.at(-1);
+        assert.equal(lastPromptCall[0], 'lovense_control');
+        assert.equal(lastPromptCall[1], '');
+        assert.equal(lastPromptCall[2], 0, 'shutdown must clear IN_PROMPT (position 0), matching updateLovensePrompt');
+
+        // Dispatching pagehide after onDisable must not trigger any further flush or log entry
+        const uploadsAfterDisable = uploads.length;
+        dom.window.dispatchEvent(new dom.window.Event('pagehide'));
+        await flush();
+        assert.equal(uploads.length, uploadsAfterDisable, 'pagehide listener is detached on shutdown');
+        assert.ok(!uploads.at(-1).text.endsWith('Page hiding — flushing log (keepalive)\n'));
+    } finally { mock.timers.reset(); }
 });

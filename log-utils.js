@@ -4,7 +4,7 @@
 
 export const DEFAULT_TOAST_SECONDS = 10;
 export const MAX_TOAST_SECONDS = 120;
-export const MAX_LOG_CHARS = 256 * 1024; // oldest lines are dropped beyond this
+export const MAX_LOG_CHARS = 1024 * 1024; // oldest whole lines are dropped beyond 1 MB
 
 /** Seconds -> clamped integer. 0 means "stay until dismissed". Garbage -> default. */
 export function clampToastSeconds(value) {
@@ -113,7 +113,7 @@ export class LogFileWriter {
     }
 
     /** Write now. Resolves true if a write succeeded. */
-    async flush() {
+    async flush(options = {}) {
         if (!this.dirty || !this.isEnabled() || this.flushing) return false;
         if (this.timer !== null) {
             this.clearTimer(this.timer);
@@ -123,7 +123,7 @@ export class LogFileWriter {
         this.dirty = false;
         let ok = false;
         try {
-            await this.upload(this.text);
+            await this.upload(this.text, options);
             this.lastError = null;
             ok = true;
         } catch (e) {
