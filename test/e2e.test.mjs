@@ -78,10 +78,12 @@ test('headless E2E: auto-connect, native tool call, IN_PROMPT order, live local 
         assert.ok(lovenseSysIdx < toolIdx, `IN_PROMPT placement must put Lovense system instruction BEFORE tool results (${lovenseSysIdx} < ${toolIdx})`);
 
         const toolPayload = JSON.parse(turn2Msgs[toolIdx].content);
-        assert.equal(toolPayload.status, 'success');
-        assert.equal(toolPayload.action, 'Pulse');
-        assert.equal(toolPayload.strength, 3, 'strength must be clamped to Ferri cap 3 in tool return');
-        assert.match(toolPayload.instruction, /Do NOT call control_lovense_toy again/);
+        assert.deepEqual(toolPayload, {
+            status: 'success',
+            action: 'Pulse',
+            strength: 3,
+            duration: 5,
+        }, 'tool return must contain clean clamped result fields without instruction');
 
         assert.match(turn1.lastDomText, /gentle pulse begins/, `unexpected DOM/chat state: ${JSON.stringify({ chat: turn1.chat, req1: mockLlm.requests[1]?.messages })}`);
 
@@ -89,7 +91,7 @@ test('headless E2E: auto-connect, native tool call, IN_PROMPT order, live local 
         const diskLogAfterTurn1 = await waitForDiskLog(dataRoot, {
             mustContain: '[INFO] Generation: [gen=1] Generation ended (commandsSeen=1, loopCommands=0, wasLooping=false)',
         });
-        assert.match(diskLogAfterTurn1.text, /\[INFO\] Lovense: Extension activated v=1\.1\.5 \(v=22\) mode=mock/);
+        assert.match(diskLogAfterTurn1.text, /\[INFO\] Lovense: Extension activated v=1\.1\.6 \(v=23\) mode=mock/);
         assert.match(diskLogAfterTurn1.text, /\[INFO\] Lovense Integration: Mock mode active/);
         assert.match(diskLogAfterTurn1.text, /\[INFO\] Generation: \[gen=1\] Generation started/);
         assert.match(diskLogAfterTurn1.text, /\[INFO\] ToolCall: \[gen=1 cmd=c1\] control_lovense_toy invoked: action=Pulse strength=3 duration=5s loop=false delay=0s toyId=all \(rawStrength=9\)/);

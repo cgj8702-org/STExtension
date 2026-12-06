@@ -1,12 +1,12 @@
 // @ts-nocheck
-import { LovenseClient } from './lovense-client.js?v=22';
+import { LovenseClient } from './lovense-client.js?v=23';
 import {
     clampStrength, clampDuration, clampDelay,
     convertRedactedTags, DelayedCommandQueue, createUnlockSession,
-} from './haptic-utils.js?v=22';
+} from './haptic-utils.js?v=23';
 import {
     clampToastSeconds, toastOptions, toastrMethod, formatLogLine, toBase64Utf8, LogFileWriter, DEFAULT_TOAST_SECONDS,
-} from './log-utils.js?v=22';
+} from './log-utils.js?v=23';
 import { SlashCommandParser } from '/scripts/slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '/scripts/slash-commands/SlashCommand.js';
 import { SlashCommandArgument, ARGUMENT_TYPE } from '/scripts/slash-commands/SlashCommandArgument.js';
@@ -14,8 +14,8 @@ import { setExtensionPrompt, extension_prompt_types, extension_prompt_roles, get
 
 const MODULE_NAME = 'lovense_integration';
 const EXTENSION_PROMPT_TAG = 'lovense_control';
-const EXTENSION_VERSION = '1.1.5';
-const CACHE_BUSTER = 'v=22';
+const EXTENSION_VERSION = '1.1.6';
+const CACHE_BUSTER = 'v=23';
 
 // Toy capability mappings
 const TOY_CAPABILITIES = {
@@ -514,7 +514,6 @@ function updateLovensePrompt() {
 
 
 function handleToolResponse(apiResponse, { action, strength, duration } = {}) {
-    const doneNote = 'Command already executed for this turn. Do NOT call control_lovense_toy again — write your in-character prose reply to the user now.';
     if (apiResponse.scheduled) {
         return JSON.stringify({
             status: 'scheduled',
@@ -522,7 +521,6 @@ function handleToolResponse(apiResponse, { action, strength, duration } = {}) {
             action,
             strength,
             duration,
-            instruction: doneNote,
         });
     }
     if (apiResponse.code === 200 || apiResponse.result === true) {
@@ -531,13 +529,11 @@ function handleToolResponse(apiResponse, { action, strength, duration } = {}) {
             action,
             strength,
             duration,
-            instruction: doneNote,
         });
     }
     return JSON.stringify({
         status: 'error',
         code: apiResponse.code,
-        instruction: 'Device command failed. Do NOT retry control_lovense_toy — write your in-character prose reply to the user now.',
     });
 }
 
@@ -1369,7 +1365,6 @@ function registerLovenseTools() {
                 const errJson = JSON.stringify({
                     status: 'error',
                     message: error.message,
-                    instruction: 'Device command failed. Do NOT retry control_lovense_toy — write your in-character prose reply to the user now.',
                 });
                 logEvent(
                     'error',
