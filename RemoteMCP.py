@@ -1,5 +1,5 @@
 # RemoteMCP.py - Lovense MCP server, full parity with STExtension index.js
-# Transports: stdio (default) or sse. Modes: local / server / mock.
+# Transports: stdio (default), sse, or streamable-http (http). Modes: local / server / mock.
 # Config via CLI KEY=VALUE args and/or env vars (CLI wins):
 #   CONNECTION_MODE=local|server|mock
 #   GAME_MODE_IP=192.168.1.100 GAME_MODE_PORT=30010   (local)
@@ -7,7 +7,7 @@
 #   DEVELOPER_TOKEN=... USER_ID=...                   (server)
 #   VERIFY_SSL=false                                   (local self-signed cert)
 #   ALLOW_DELAYED_COMMANDS=true                        (opt-in: honour the 'delay' argument)
-#   MCP_TRANSPORT=stdio|sse MCP_HOST=127.0.0.1 MCP_PORT=8000
+#   MCP_TRANSPORT=stdio|sse|streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8000
 import asyncio
 import logging
 import os

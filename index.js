@@ -293,8 +293,8 @@ function startLoopingCommands() {
 }
 
 /**
- * Stop playback and send a stop signal to all devices.
- * Used by Stop / Stop All. (GENERATION_ENDED only clears loop state, see clearLoopState.)
+ * Reset loop playback timers and index without sending a device Stop.
+ * Called at generation end (before re-arming loops or issuing Post-loop Stop) and on Stop.
  */
 function clearLoopState() {
     isLooping = false;
@@ -332,6 +332,10 @@ function stopEverything(reason = 'manual') {
     stopLoopingCommands();
 }
 
+/**
+ * Stop playback and send a stop signal to all devices.
+ * Used by stopEverything() (Stop command / Stop All / /lovense-stop).
+ */
 function stopLoopingCommands() {
     const wasLooping = isLooping;
     clearLoopState();
@@ -407,9 +411,6 @@ async function updateToyCache({ forceLog = false } = {}) {
     }
 }
 
-/**
- * Generates dynamic instructions based on connected toys and capabilities
- */
 const DELAY_GUIDELINES = `DELAYED COMMANDS (the user enabled this): pass 'delay' (seconds, 1-300) to schedule a command that fires later, while the user keeps reading. Because the user opted in, the timing may be left unannounced in-story. Same limits as always: strength 0-3, never open with 3, at most 3 delayed commands pending, and any Stop cancels everything pending. Do not stack delayed commands to build up total intensity.`;
 
 const UNLOCK_GUIDELINES = `HAPTIC UNLOCK (the user enabled this): you may hide a secret inside <redacted haptic_unlock="true" action="Pulse" strength="1" duration="20">secret text</redacted>. The text stays blurred until the USER chooses to start the cycle and the toy finishes it; the user can cancel at any time, which keeps it hidden. The extension fires the toy itself — do NOT also call control_lovense_toy for that cycle. strength 0-3, duration 1-60. Never hide information the story cannot proceed without.`;
@@ -421,6 +422,9 @@ function getOptionalGuidelines() {
     return parts.length ? `\n\n${parts.join('\n\n')}` : '';
 }
 
+/**
+ * Generate dynamic system instructions describing connected toys and capabilities.
+ */
 function generateDynamicPrompt() {
     const toyKeys = Object.keys(cachedToys);
     const guidelines = (settings?.customGuidelines || defaultSettings.customGuidelines) + getOptionalGuidelines();
@@ -551,12 +555,7 @@ function getDelayedQueue() {
     return delayedQueue;
 }
 
-/**
- * Single choke point for device commands from the tool, parser and slash command.
- * - Stop cancels delayed commands, unlocks and loops, then stops the device.
- * - delay is honoured only when the user enabled "Allow delayed commands".
- * Callers must pass already-clamped strength/duration.
- */
+/** Send one device command via client.sendCommand() and record a correlated timing log entry. */
 async function sendLogged(cmd, label = 'Command', cmdId = null) {
     const idPart = cmdId ? ` cmd=${cmdId}` : '';
     const genPart = `gen=${genTag()}`;
@@ -583,6 +582,12 @@ async function sendLogged(cmd, label = 'Command', cmdId = null) {
     }
 }
 
+/**
+ * Single choke point for device commands from the tool, parser and slash command.
+ * - Stop cancels delayed commands, unlocks and loops, then stops the device.
+ * - delay is honoured only when the user enabled "Allow delayed commands".
+ * Callers must pass already-clamped strength/duration.
+ */
 async function dispatchCommand({ action, strength, duration, toyId = null, delay = 0, cmdId = nextCmdId(), label = 'Command' }) {
     if (String(action).toLowerCase() === 'stop') {
         cancelPendingActivity();
@@ -648,7 +653,9 @@ function parseAttributes(attrString) {
 }
 
 /**
- * Fallback Path: Parser hook to catch, execute, and remove Markdown-JSON blocks or manual XML tags.
+ * Fallback & lifecycle hook handler: registers parser extraction for Markdown JSON/`lovense` blocks,
+ * XML `<call:control_lovense_toy ...>` tags, and inline `control_lovense_toy(...)` calls on live
+ * generations, plus loop replay, `<redacted>` unlock setup, and `IN_PROMPT` refresh across sessions.
  */
 function registerParserHook(lovenseClient) {
     const { eventSource, event_types } = stContext;
@@ -1461,7 +1468,7 @@ export async function onActivate() {
         registerLovenseSlashCommands();
         registerLovenseTools();
 
-        // Always register the parser hook to clean up and execute any manual XML/JSON blocks outputted in text
+        // Always register fallback response parsing and generation/chat lifecycle hooks
         console.log("[Lovense] Enabling parser hook pipeline...");
         registerParserHook(client);
 
