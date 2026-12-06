@@ -1,12 +1,12 @@
 // @ts-nocheck
-import { LovenseClient } from './lovense-client.js?v=21';
+import { LovenseClient } from './lovense-client.js?v=22';
 import {
     clampStrength, clampDuration, clampDelay,
     convertRedactedTags, DelayedCommandQueue, createUnlockSession,
-} from './haptic-utils.js?v=21';
+} from './haptic-utils.js?v=22';
 import {
     clampToastSeconds, toastOptions, toastrMethod, formatLogLine, toBase64Utf8, LogFileWriter, DEFAULT_TOAST_SECONDS,
-} from './log-utils.js?v=21';
+} from './log-utils.js?v=22';
 import { SlashCommandParser } from '/scripts/slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '/scripts/slash-commands/SlashCommand.js';
 import { SlashCommandArgument, ARGUMENT_TYPE } from '/scripts/slash-commands/SlashCommandArgument.js';
@@ -14,8 +14,8 @@ import { setExtensionPrompt, extension_prompt_types, extension_prompt_roles, get
 
 const MODULE_NAME = 'lovense_integration';
 const EXTENSION_PROMPT_TAG = 'lovense_control';
-const EXTENSION_VERSION = '1.1.4';
-const CACHE_BUSTER = 'v=21';
+const EXTENSION_VERSION = '1.1.5';
+const CACHE_BUSTER = 'v=22';
 
 // Toy capability mappings
 const TOY_CAPABILITIES = {
@@ -98,6 +98,7 @@ let delayedQueue = null;
 const activeUnlocks = new Set(); // abort() functions of running unlock sessions
 let generationInFlight = false;
 let generationGraceUntil = 0; // ms timestamp; late render events right after a generation still count
+let pendingToolFollowup = false;
 
 // ---- Notifications + local log ---------------------------------------------------------------
 const LOG_FILE_BASE = 'lovense-integration';
@@ -857,18 +858,32 @@ function registerParserHook(lovenseClient) {
         enhanceRedactedInMessage(chatIndex);
     });
 
-    // Clear command queue when new generation starts
+    // Clear command queue when new user generation starts (ignore dryRun token counts and preserve state across tool-call recursion)
     eventSource.on(event_types.GENERATION_STARTED, (genType, _opts, dryRun) => {
+        if (dryRun) {
+            logEvent('info', `[gen=${genTag()}] Generation dryRun skipped (type=${genType || 'normal'})`, 'Generation');
+            return;
+        }
+        // Guard against SillyTavern's clearChat() wiping extension_prompts between sessions/chats.
+        updateLovensePrompt();
+        if (pendingToolFollowup && generationInFlight) {
+            pendingToolFollowup = false;
+            lastProcessedText = "";
+            logEvent('info', `[gen=${genTag()}] Generation continuing after tool call(s) (type=${genType || 'normal'}, cmdsSeen=${messageCommands.length})`, 'Generation');
+            return;
+        }
+        pendingToolFollowup = false;
         activeGenId = ++generationSeq;
         generationInFlight = true;
         messageCommands = [];
         lastProcessedText = "";
         console.log('[Lovense] Generation started - cleared command queue');
-        logEvent('info', `[gen=${genTag()}] Generation started (type=${genType || 'normal'}${dryRun ? ', dryRun=true' : ''}) — cleared command queue`, 'Generation');
+        logEvent('info', `[gen=${genTag()}] Generation started (type=${genType || 'normal'}) — cleared command queue`, 'Generation');
     });
 
     const onGenerationFinished = () => {
         generationInFlight = false;
+        pendingToolFollowup = false;
         generationGraceUntil = Date.now() + 3000;
     };
     if (event_types.GENERATION_STOPPED) {
@@ -898,6 +913,9 @@ function registerParserHook(lovenseClient) {
 
     if (event_types.TOOL_CALLS_PERFORMED) {
         eventSource.on(event_types.TOOL_CALLS_PERFORMED, (payload) => {
+            if (generationInFlight) {
+                pendingToolFollowup = true;
+            }
             const calls = Array.isArray(payload) ? payload : (payload?.toolCalls || []);
             const names = Array.isArray(calls)
                 ? calls.map(c => c?.name || c?.function?.name || c?.toolName || 'unknown').filter(Boolean)
@@ -908,12 +926,14 @@ function registerParserHook(lovenseClient) {
         });
     }
 
-    // A delayed command must never leak into a different chat.
+    // A delayed command must never leak into a different chat; re-inject after clearChat() wipes extension_prompts.
     eventSource.on(event_types.CHAT_CHANGED, (chatFile) => {
         logEvent('info', `[gen=${genTag()}] Chat changed${chatFile ? ` (${chatFile})` : ''} — cancelling pending activity`, 'Generation');
         cancelPendingActivity();
+        pendingToolFollowup = false;
         activeGenId = null;
         lastProcessedText = "";
+        updateLovensePrompt();
     });
 }
 

@@ -156,14 +156,25 @@ Notes:
 ## Development
 
 ```bash
-npm install              # dev dependencies (jsdom, jquery, express)
-npm test                 # unit tests + integration tests that load the real index.js against a fake SillyTavern
+npm install              # dev dependencies (jsdom, jquery, express, playwright-core)
+npm test                 # unit tests + JSDOM integration tests against fake SillyTavern
+npm run test:e2e         # real headless Chrome + real SillyTavern server + mock OpenAI/Lovense E2E test
 python3 -m pip install -r requirements.txt -r requirements-dev.txt
 python3 -m pytest test   # RemoteMCP tests (mock mode, no network)
 npm run callback-server  # optional: small Express server for Lovense callbacks
 ```
 
-`manifest.json` and the `?v=` query strings (currently `21`) on the imports in `index.js` act as cache-busters. Bump them together when you ship a change, or browsers may keep serving old scripts.
+For repeatable headless end-to-end runs against your own configured LLM (`auto_connect`) without touching your real chats:
+
+```bash
+# Clones your settings, secrets, and characters into a temp --dataRoot on a fresh port (Mock Lovense by default):
+node scripts/e2e-run.mjs --live --character "Lovense Operator" --message "Pls"
+
+# Or attach headless Chrome directly to an already-running SillyTavern port:
+node scripts/e2e-run.mjs --url http://127.0.0.1:8000 --character "Lovense Operator" --new-chat --message "Pls"
+```
+
+`manifest.json` and the `?v=` query strings (currently `22`) on the imports in `index.js` act as cache-busters. Bump them together when you ship a change, or browsers may keep serving old scripts.
 
 ## Security Note
 
