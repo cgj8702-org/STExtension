@@ -39,9 +39,9 @@ function buildModuleSource() {
     swap("'/scripts/slash-commands/SlashCommand.js'", `'${stubUrl(stubs.cmd)}'`);
     swap("'/scripts/slash-commands/SlashCommandArgument.js'", `'${stubUrl(stubs.arg)}'`);
     swap("'/script.js'", `'${stubUrl(stubs.script)}'`);
-    swap("'./lovense-client.js?v=22'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
-    swap("'./log-utils.js?v=22'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
-    swap("'./haptic-utils.js?v=22'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
+    swap("'./lovense-client.js?v=23'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
+    swap("'./log-utils.js?v=23'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
+    swap("'./haptic-utils.js?v=23'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
     return src;
 }
 
@@ -645,14 +645,27 @@ test('prompt placement: uses IN_PROMPT (0) so instructions never appear after to
     assert.equal(latest[2], 0, 'must inject at IN_PROMPT (0), not IN_CHAT depth 0 after tool results');
 });
 
-test('tool response: includes stop-calling instruction so reasoning models narrate instead of looping', async () => {
+test('tool response: returns clean factual status fields without injecting an instruction prompt', async () => {
     const { tools } = await boot({ settings: { connectionMode: 'mock' } });
     const parsed = JSON.parse(await tools.control_lovense_toy.action({ action: 'Pulse', strength: 2, duration: 8 }));
-    assert.equal(parsed.status, 'success');
-    assert.equal(parsed.action, 'Pulse');
-    assert.equal(parsed.strength, 2);
-    assert.equal(parsed.duration, 8);
-    assert.match(parsed.instruction, /Do NOT call control_lovense_toy again/i);
+    assert.deepEqual(parsed, {
+        status: 'success',
+        action: 'Pulse',
+        strength: 2,
+        duration: 8,
+    });
+    assert.equal('instruction' in parsed, false);
+
+    // Thrown transport errors also return factual error JSON without an instruction field
+    const { tools: localTools } = await boot({ settings: { connectionMode: 'local' } });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        if (String(url).includes('/command')) throw new Error('ECONNREFUSED');
+        return origFetch(url, init);
+    };
+    const errParsed = JSON.parse(await localTools.control_lovense_toy.action({ action: 'Vibrate', strength: 1, duration: 5 }));
+    assert.deepEqual(errParsed, { status: 'error', message: 'ECONNREFUSED' });
+    assert.equal('instruction' in errParsed, false);
 });
 
 test('guidelines migration: upgrades saved legacy NARRATION RULE while leaving custom guidelines untouched', async () => {
@@ -681,7 +694,7 @@ test('onActivate: local and server modes never log or toast Mock mode active', a
                 `${mode} mode must not show Mock mode toast`,
             );
             const logText = uploads.at(-1).text;
-            assert.match(logText, new RegExp(`Extension activated v=1\\.1\\.5 \\(v=22\\) mode=${mode}`));
+            assert.match(logText, new RegExp(`Extension activated v=1\\.1\\.6 \\(v=23\\) mode=${mode}`));
             assert.ok(!logText.includes('Mock mode active'), `${mode} mode must not log Mock mode active`);
         }
     } finally { mock.timers.reset(); }

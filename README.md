@@ -174,7 +174,7 @@ node scripts/e2e-run.mjs --live --character "Lovense Operator" --message "Pls"
 node scripts/e2e-run.mjs --url http://127.0.0.1:8000 --character "Lovense Operator" --new-chat --message "Pls"
 ```
 
-`manifest.json` and the `?v=` query strings (currently `22`) on the imports in `index.js` act as cache-busters. Bump them together when you ship a change, or browsers may keep serving old scripts.
+`manifest.json` and the `?v=` query strings (currently `23`) on the imports in `index.js` act as cache-busters. Bump them together when you ship a change, or browsers may keep serving old scripts.
 
 ## Security Note
 
