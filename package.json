@@ -1,11 +1,13 @@
 {
   "name": "st-lovense-extension",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "private": true,
   "description": "Lovense toy integration for SillyTavern (dev tooling: unit tests + optional callback server)",
   "type": "module",
   "scripts": {
-    "test": "node --test",
+    "test": "node --test test/*.test.js",
+    "test:e2e": "node --test test/e2e.test.mjs",
+    "test:e2e:live": "node scripts/e2e-run.mjs --live",
     "callback-server": "node lovenseCallbackServer.cjs"
   },
   "dependencies": {
@@ -13,6 +15,7 @@
   },
   "devDependencies": {
     "jquery": "^3.8.0",
-    "jsdom": "^31.0.1"
+    "jsdom": "^31.0.1",
+    "playwright-core": "^1.65.2"
   }
 }

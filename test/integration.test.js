@@ -39,9 +39,9 @@ function buildModuleSource() {
     swap("'/scripts/slash-commands/SlashCommand.js'", `'${stubUrl(stubs.cmd)}'`);
     swap("'/scripts/slash-commands/SlashCommandArgument.js'", `'${stubUrl(stubs.arg)}'`);
     swap("'/script.js'", `'${stubUrl(stubs.script)}'`);
-    swap("'./lovense-client.js?v=21'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
-    swap("'./log-utils.js?v=21'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
-    swap("'./haptic-utils.js?v=21'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
+    swap("'./lovense-client.js?v=22'", `'${pathToFileURL(new URL('./lovense-client.js', root).pathname)}'`);
+    swap("'./log-utils.js?v=22'", `'${pathToFileURL(new URL('./log-utils.js', root).pathname)}'`);
+    swap("'./haptic-utils.js?v=22'", `'${pathToFileURL(new URL('./haptic-utils.js', root).pathname)}'`);
     return src;
 }
 
@@ -107,6 +107,7 @@ async function boot({ settings = {}, nativeTools = true, existingLog = null, exi
             MESSAGE_RECEIVED: 'msg_recv', CHARACTER_MESSAGE_RENDERED: 'char_render',
             GENERATION_STARTED: 'gen_start', GENERATION_ENDED: 'gen_end',
             GENERATION_STOPPED: 'gen_stop', CHAT_CHANGED: 'chat_changed', APP_READY: 'app_ready',
+            TOOL_CALLS_PERFORMED: 'tool_calls_performed',
         },
         isToolCallingSupported: () => nativeTools,
         registerFunctionTool: t => { tools[t.name] = t; stats.registers++; },
@@ -680,7 +681,7 @@ test('onActivate: local and server modes never log or toast Mock mode active', a
                 `${mode} mode must not show Mock mode toast`,
             );
             const logText = uploads.at(-1).text;
-            assert.match(logText, new RegExp(`Extension activated v=1\\.1\\.4 \\(v=21\\) mode=${mode}`));
+            assert.match(logText, new RegExp(`Extension activated v=1\\.1\\.5 \\(v=22\\) mode=${mode}`));
             assert.ok(!logText.includes('Mock mode active'), `${mode} mode must not log Mock mode active`);
         }
     } finally { mock.timers.reset(); }
@@ -803,5 +804,41 @@ test('onDisable: clears IN_PROMPT (position 0) and detaches pagehide flush liste
         await flush();
         assert.equal(uploads.length, uploadsAfterDisable, 'pagehide listener is detached on shutdown');
         assert.ok(!uploads.at(-1).text.endsWith('Page hiding — flushing log (keepalive)\n'));
+    } finally { mock.timers.reset(); }
+});
+
+test('CHAT_CHANGED and GENERATION_STARTED re-inject IN_PROMPT after SillyTavern clearChat resets extension_prompts', async () => {
+    const { emit } = await boot({ settings: { connectionMode: 'mock' } });
+    const { prompts } = await import(stubUrl(stubs.script));
+
+    const beforeChatChange = prompts.length;
+    await emit('chat_changed', 'Seraphina - 2026-12-06.jsonl');
+    assert.ok(prompts.length > beforeChatChange, 'CHAT_CHANGED must re-call setExtensionPrompt');
+    assert.equal(prompts.at(-1)[0], 'lovense_control');
+    assert.equal(prompts.at(-1)[2], 0);
+    assert.match(prompts.at(-1)[1], /\[LOVENSE SYSTEM INSTRUCTION/);
+
+    const beforeGenStart = prompts.length;
+    await emit('gen_start');
+    assert.ok(prompts.length > beforeGenStart, 'GENERATION_STARTED must ensure setExtensionPrompt is set');
+    assert.equal(prompts.at(-1)[0], 'lovense_control');
+    assert.match(prompts.at(-1)[1], /\[LOVENSE SYSTEM INSTRUCTION/);
+});
+
+test('dryRun GENERATION_STARTED does not clobber queue and TOOL_CALLS_PERFORMED preserves loop across follow-up', async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    try {
+        const { tools, sent, emit } = await boot();
+        await emit('gen_start', 'normal', {}, false);
+        await tools.control_lovense_toy.action({ action: 'Pulse', strength: 2, duration: 5, loop: true });
+        await emit('tool_calls_performed', [{ name: 'control_lovense_toy' }]);
+        // SillyTavern calls Generate() recursively for the post-tool prose reply and also fires dryRun token counts.
+        await emit('gen_start', 'normal', {}, false);
+        await emit('gen_start', 'normal', {}, true);
+        await emit('gen_end');
+        mock.timers.tick(5200);
+        await new Promise(r => setImmediate(r));
+        assert.ok(sent.length >= 2, `loop=true command must survive tool-call follow-up + dryRun, got ${sent.length}`);
+        await tools.control_lovense_toy.action({ action: 'Stop', strength: 0, duration: 0 });
     } finally { mock.timers.reset(); }
 });
