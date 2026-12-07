@@ -2,7 +2,7 @@
   "name": "st-lovense-extension",
   "version": "1.1.6",
   "private": true,
-  "description": "Lovense toy integration for SillyTavern (dev tooling: unit tests + optional callback server)",
+  "description": "Lovense toy integration for SillyTavern (dev tooling: unit/E2E tests + optional callback server)",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.js",
